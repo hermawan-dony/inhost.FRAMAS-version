@@ -139,7 +139,7 @@ if ($action === 'list') {
             (SELECT COUNT(*) FROM bc_po_user u WHERE (u.dept_kode = d.kode OR u.dept_kode = '*') AND u.aktif = 'Y' AND (u.cmp_id = d.cmp_id OR u.cmp_id = '' OR u.cmp_id IS NULL)) as approver_count
             FROM bc_dept d 
             $whereSql 
-            ORDER BY (d.kode IN ('PRODUKSI', 'PPIC', 'MAINTENANCE', 'GA', 'IT', 'QC')) DESC, d.kode ASC 
+            ORDER BY (d.kode LIKE 'FI%' OR d.kode IN ('PRODUKSI', 'PPIC', 'MAINTENANCE', 'GA', 'IT', 'QC')) DESC, d.kode ASC 
             LIMIT $offset, $limit";
     
     $data = [];

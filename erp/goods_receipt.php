@@ -999,7 +999,8 @@ if ($action === 'post_it_inv') {
             $kodeBarang = $it['kode_barang'];
             $posTarif   = $it['pos_tarif'] ?: ($it['mat_hs'] ?? '');
             $uraian     = $it['uraian'];
-            $klas       = $it['mat_klas'] ?: 'Raw Materials';
+            $klasRaw    = trim((string)($it['mat_klas'] ?? ''));
+            $klas       = ($klasRaw !== '' && $klasRaw !== '-') ? $klasRaw : 'Raw Materials';
             $unit       = $it['sat'] ?: 'PCE';
             $nilai      = (float)($it['amount'] > 0 ? $it['amount'] : ($qtyAkt * (float)$it['price']));
             $idHeader   = !empty($noAju) ? $noAju : $riNo;

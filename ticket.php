@@ -1826,10 +1826,10 @@ if ($action === 'mark_read') {
                         icon: 'fa-solid fa-chart-column',
                         iconColor: '#3b82f6',
                         items: [
-                            { id: 'it_inventory_1a', name: 'Laporan Pemasukan Barang', badge: '1A', badgeColor: '#0ea5e9' },
-                            { id: 'it_inventory_1b', name: 'Laporan Pengeluaran Barang', badge: '1B', badgeColor: '#10b981' },
-                            { id: 'it_inventory_1c', name: 'Posisi WIP (Barang Dalam Proses)', badge: '1C', badgeColor: '#f59e0b' },
-                            { id: 'it_inventory_1d', name: 'Mutasi Barang (Bahan Baku / Jadi / Scrap)', badge: '1D', badgeColor: '#8b5cf6' },
+                            { id: 'it_inventory_1a', name: 'Incoming Goods', badge: '1A', badgeColor: '#0ea5e9' },
+                            { id: 'it_inventory_1b', name: 'Outgoing Goods', badge: '1B', badgeColor: '#10b981' },
+                            { id: 'it_inventory_1c', name: 'WIP Position', badge: '1C', badgeColor: '#f59e0b' },
+                            { id: 'it_inventory_1d', name: 'Inventory Movement', badge: '1D', badgeColor: '#8b5cf6' },
                             { id: 'it_inventory_log', name: 'Log Perubahan Data IT Inventory' },
                             { id: 'kek_integration', name: 'Integrasi KEK (LNSW)', badge: 'KEK', badgeColor: '#722ed1' }
                         ]
@@ -1954,10 +1954,10 @@ if ($action === 'mark_read') {
                         icon: 'fa-solid fa-chart-column',
                         iconColor: '#3b82f6',
                         items: [
-                            { id: 'it_inventory_1a', name: 'Laporan Pemasukan Barang', badge: '1A', badgeColor: '#0ea5e9' },
-                            { id: 'it_inventory_1b', name: 'Laporan Pengeluaran Barang', badge: '1B', badgeColor: '#10b981' },
-                            { id: 'it_inventory_1c', name: 'Posisi WIP (Barang Dalam Proses)', badge: '1C', badgeColor: '#f59e0b' },
-                            { id: 'it_inventory_1d', name: 'Mutasi Barang (Bahan Baku / Jadi / Scrap)', badge: '1D', badgeColor: '#8b5cf6' },
+                            { id: 'it_inventory_1a', name: 'Incoming Goods', badge: '1A', badgeColor: '#0ea5e9' },
+                            { id: 'it_inventory_1b', name: 'Outgoing Goods', badge: '1B', badgeColor: '#10b981' },
+                            { id: 'it_inventory_1c', name: 'WIP Position', badge: '1C', badgeColor: '#f59e0b' },
+                            { id: 'it_inventory_1d', name: 'Inventory Movement', badge: '1D', badgeColor: '#8b5cf6' },
                             { id: 'it_inventory_log', name: 'Log Perubahan Data IT Inventory' },
                             { id: 'kek_integration', name: 'Integrasi KEK (LNSW)', badge: 'KEK', badgeColor: '#722ed1' }
                         ]

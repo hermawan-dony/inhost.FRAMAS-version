@@ -116,7 +116,7 @@ FROM (
 	       ']'
 	    ) as json
  	FROM bc_ceisa_entitas a
- 	LEFT JOIN bc_ceisa_entidx b ON b.bc = '30' AND a.kode_entitas = b.kode_entitas 
+ 	LEFT JOIN bc_ceisa_entidx b ON b.cmp_id = a.cmp_id AND b.bc = '30' AND a.kode_entitas = b.kode_entitas 
  	WHERE a.nomor_aju = :ls_aju
 	
 	UNION ALL

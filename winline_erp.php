@@ -16,10 +16,7 @@
  *    - Sesuai flow logic w_custom_form_trn.srw (menggunakan v_supplier_mas, v_customer_mas, dan profil bc_ceisa_company)
  * 
  * Koneksi Database Winline ERP (Microsoft SQL Server):
- *   Host     : 192.168.170.254
- *   Database : FRAMASDB
- *   UID      : admin
- *   PWD      : @#IT@fr4m45$%
+ *   Konfigurasi kredensial terenkripsi di luar webroot (dimuat via winline_helper.php)
  */
 
 if (session_status() === PHP_SESSION_NONE) {
@@ -37,6 +34,24 @@ if (!in_array($targetType, ['sales_invoice', 'dn_transfer', 'purchase_order'])) 
     $targetType = 'sales_invoice';
 }
 
+if ($targetType === 'sales_invoice' && empty($_POST)) {
+    $qs = $_SERVER['QUERY_STRING'] ?? '';
+    header("Location: /winline_sales_invoice.php?" . $qs);
+    exit;
+}
+
+if ($targetType === 'dn_transfer' && empty($_POST)) {
+    $qs = $_SERVER['QUERY_STRING'] ?? '';
+    header("Location: /winline_dn_transfer.php?" . $qs);
+    exit;
+}
+
+if ($targetType === 'purchase_order' && empty($_POST)) {
+    $qs = $_SERVER['QUERY_STRING'] ?? '';
+    header("Location: /winline_purchase_order.php?" . $qs);
+    exit;
+}
+
 $escCmp = $koneksi->real_escape_string($sessionCmpId);
 
 // Ambil profil perusahaan aktif
@@ -46,30 +61,7 @@ if ($resCmp && $rC = $resCmp->fetch_assoc()) {
     $company = $rC;
 }
 
-// -------------------------------------------------------------
-// HELPER 1: KONEKSI KE SQL SERVER WINLINE (FRAMASDB)
-// -------------------------------------------------------------
-if (!function_exists('getWinlineDb')) {
-    function getWinlineDb() {
-        static $conn = null;
-        if ($conn !== null) return $conn;
-
-        $serverName = "192.168.170.254";
-        $connectionInfo = array(
-            "Database" => "FRAMASDB",
-            "UID" => "admin",
-            "PWD" => "@#IT@fr4m45$%",
-            "CharacterSet" => "UTF-8",
-            "TrustServerCertificate" => true,
-            "LoginTimeout" => 4
-        );
-
-        if (function_exists('sqlsrv_connect')) {
-            $conn = @sqlsrv_connect($serverName, $connectionInfo);
-        }
-        return $conn;
-    }
-}
+// Koneksi Winline SQL Server (getWinlineDb) dimuat terpusat dari winline_helper.php (terenkripsi di luar webroot)
 
 // -------------------------------------------------------------
 // HELPER 2: PENCARIAN DATA PARTNER (v_supplier_mas & v_customer_mas)

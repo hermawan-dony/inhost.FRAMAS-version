@@ -8,7 +8,13 @@
 session_start();
 require_once __DIR__ . '/koneksi.php';
 
-$isAdmin = !empty($_SESSION['is_admin']) || (isset($_GET['is_admin']) && $_GET['is_admin'] === '1');
+if (empty($_SESSION['user_id']) || empty($_SESSION['company_cmp_id'])) {
+    http_response_code(403);
+    echo '<!DOCTYPE html><html lang="id"><head><meta charset="UTF-8"><title>403 Forbidden</title></head><body style="font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#f0f2f5;"><div style="background:#fff;padding:28px 32px;border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,0.08);text-align:center;"><h3 style="margin:0 0 8px;color:#cf1322;">Akses Ditolak</h3><p style="margin:0 0 14px;color:#595959;font-size:13px;">Silakan login terlebih dahulu melalui Portal INHOST.</p><a href="index.php" style="color:#1890ff;font-size:13px;font-weight:600;text-decoration:none;">Ke Halaman Login</a></div></body></html>';
+    exit;
+}
+
+$isAdmin = !empty($_SESSION['is_super_admin']) || !empty($_SESSION['is_admin']);
 $defaultCmpId = $_REQUEST['cmp_id'] ?? ($_SESSION['company_cmp_id'] ?? '');
 $type = strtolower(trim($_REQUEST['type'] ?? 'ceisa')); // 'ceisa' atau 'insw'
 $isMfaInsw = ($type === 'insw');

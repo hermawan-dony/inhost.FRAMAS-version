@@ -69,7 +69,11 @@ if (!defined('CEISA_CALC_HELPER_LOADED')) {
 
         // Susun query update header
         $updates = [];
-        $updates[] = "cif = $cif";
+        if ($kodeDok === '40') {
+            $updates[] = "cif = 0";
+        } else {
+            $updates[] = "cif = $cif";
+        }
         if ($fob > 0) $updates[] = "fob = $fob";
         if ($freight > 0) $updates[] = "freight = $freight";
         if ($asuransi > 0) {
@@ -553,8 +557,8 @@ if (!defined('CEISA_CALC_HELPER_LOADED')) {
             $kp = strtoupper($item['kode_pungutan']);
             if ($kp === 'PPNLOKAL' && $item['total'] == 0) continue;
 
-            // Akumulasi tarif CEISA 4.0 tanpa pembulatan ribuan (sinkron dengan portal CEISA 4.0)
-            $nilai = round($item['total'], 2);
+            // Aturan resmi Bea Cukai CEISA 4.0 (PMK 190): Nilai pungutan per jenis pungutan dibulatkan ke atas dalam ribuan rupiah penuh (CEIL)
+            $nilai = ($item['total'] > 0) ? (ceil($item['total'] / 1000) * 1000) : 0;
 
             $newPungutan[] = [
                 'cmp_id' => $cmp_id,
@@ -577,7 +581,7 @@ if (!defined('CEISA_CALC_HELPER_LOADED')) {
 
         return [
             'status' => 'OK',
-            'message' => "Kalkulasi pungutan sukses! Dihitung " . count($newPungutan) . " jenis pungutan dari $source (sesuai akumulasi tarif CEISA 4.0).",
+            'message' => "Kalkulasi pungutan sukses! Dihitung " . count($newPungutan) . " jenis pungutan dari $source (pembulatan ribuan CEISA).",
             'source' => $source,
             'count' => count($newPungutan),
             'rows' => $newPungutan
@@ -680,6 +684,17 @@ if (!defined('CEISA_CALC_HELPER_LOADED')) {
                     }
                 }
 
+                // Cek dari Winline ERP via lookupItemHsCode (V_MAIN_PRODUCT / CUSTOM_D1TRN)
+                if (empty($hsFound)) {
+                    if (!function_exists('lookupItemHsCode') && file_exists(__DIR__ . '/winline_helper.php')) {
+                        require_once __DIR__ . '/winline_helper.php';
+                    }
+                    if (function_exists('lookupItemHsCode')) {
+                        $wConn = function_exists('getWinlineDb') ? getWinlineDb() : null;
+                        $hsFound = lookupItemHsCode($wConn, $koneksi, $kb);
+                    }
+                }
+
                 if (!empty($hsFound)) {
                     $cleanedHs = preg_replace('/[^0-9]/', '', $hsFound);
                     if (!empty($cleanedHs)) {
@@ -717,6 +732,17 @@ if (!defined('CEISA_CALC_HELPER_LOADED')) {
                     $q2 = $koneksi->query("SELECT hs FROM bc_ceisa_bahanbaku WHERE kode_barang = '$kb' AND CAST(hs AS UNSIGNED) > 0 ORDER BY nomor_aju DESC, seri_barang DESC, seri_bahan_baku DESC LIMIT 1");
                     if ($q2 && $r2 = $q2->fetch_assoc()) {
                         $hsFound = trim($r2['hs']);
+                    }
+                }
+
+                // Cek dari Winline ERP via lookupItemHsCode (V_MAIN_PRODUCT / CUSTOM_D1TRN)
+                if (empty($hsFound)) {
+                    if (!function_exists('lookupItemHsCode') && file_exists(__DIR__ . '/winline_helper.php')) {
+                        require_once __DIR__ . '/winline_helper.php';
+                    }
+                    if (function_exists('lookupItemHsCode')) {
+                        $wConn = function_exists('getWinlineDb') ? getWinlineDb() : null;
+                        $hsFound = lookupItemHsCode($wConn, $koneksi, $kb);
                     }
                 }
 
@@ -1315,8 +1341,12 @@ if (!defined('CEISA_CALC_HELPER_LOADED')) {
     /**
      * 14. Quick Picker Master Barang (bc_material)
      */
-    function ceisa_get_material_picker($koneksi, $search = '', $klas = '', $limit = 60) {
+    function ceisa_get_material_picker($koneksi, $search = '', $klas = '', $limit = 60, $cmpId = '') {
         $where = ["(AKTIF = 1 OR AKTIF IS NULL OR AKTIF = 'Y' OR AKTIF = '1')"];
+        if (!empty($cmpId)) {
+            $escCmp = $koneksi->real_escape_string($cmpId);
+            $where[] = "cmp_id = '$escCmp'";
+        }
         if (!empty($search)) {
             $esc = $koneksi->real_escape_string($search);
             $where[] = "(KODE_BARANG LIKE '%$esc%' OR URAIAN LIKE '%$esc%' OR MODEL LIKE '%$esc%' OR POS_TARIF LIKE '%$esc%')";
@@ -1326,7 +1356,7 @@ if (!defined('CEISA_CALC_HELPER_LOADED')) {
             $where[] = "KLAS = '$escK'";
         }
         $whereSql = implode(' AND ', $where);
-        $q = $koneksi->query("SELECT KODE_BARANG, URAIAN, MODEL, POS_TARIF, KODE_SATUAN, UNIT_PRICE, BERAT, KLAS 
+        $q = $koneksi->query("SELECT KODE_BARANG, URAIAN, MODEL, POS_TARIF, KODE_SATUAN, UNIT_PRICE, BERAT, KLAS, MERK, TIPE, UKURAN 
             FROM bc_material WHERE $whereSql ORDER BY KODE_BARANG ASC LIMIT " . intval($limit));
         $data = [];
         if ($q) {
@@ -1339,7 +1369,10 @@ if (!defined('CEISA_CALC_HELPER_LOADED')) {
                     'kode_satuan' => $r['KODE_SATUAN'] ?: 'PCE',
                     'unit_price' => floatval($r['UNIT_PRICE'] ?? 0),
                     'berat' => floatval($r['BERAT'] ?? 0),
-                    'klas' => $r['KLAS']
+                    'klas' => $r['KLAS'],
+                    'merk' => $r['MERK'] ?? '',
+                    'tipe' => $r['TIPE'] ?? '',
+                    'ukuran' => $r['UKURAN'] ?? ''
                 ];
             }
         }
@@ -1457,8 +1490,12 @@ if (!defined('CEISA_CALC_HELPER_LOADED')) {
     /**
      * 16. Quick Picker Dokumen Masuk Eks BC (bc_1ab2 AB = 'A')
      */
-    function ceisa_get_incoming_picker($koneksi, $search = '', $bc = '', $limit = 60) {
+    function ceisa_get_incoming_picker($koneksi, $search = '', $bc = '', $limit = 60, $cmpId = '') {
         $where = ["a.AB = 'A'"];
+        if (!empty($cmpId)) {
+            $escCmp = $koneksi->real_escape_string($cmpId);
+            $where[] = "a.cmp_id = '$escCmp'";
+        }
         if (!empty($search)) {
             $esc = $koneksi->real_escape_string($search);
             $where[] = "(a.NOMOR_AJU LIKE '%$esc%' OR a.NOMOR_DAFTAR LIKE '%$esc%' OR a.KODE_BARANG LIKE '%$esc%' OR a.URAIAN LIKE '%$esc%' OR a.NAMA_BS LIKE '%$esc%')";
@@ -1648,6 +1685,271 @@ if (!defined('CEISA_CALC_HELPER_LOADED')) {
         return [
             'status' => 'OK',
             'message' => "Berhasil menambahkan $inserted dokumen asal ke tracking eks-BC!",
+            'inserted_count' => $inserted
+        ];
+    }
+
+    /**
+     * 18. Ambil Rekomendasi Partner (Supplier/Customer) untuk Dokumen AJU Aktif & Daftar Partner Historis
+     */
+    function ceisa_get_staging_barang_partners($koneksi, $nomor_aju, $cmp_id, $clientPartner = '') {
+        $escAju = $koneksi->real_escape_string($nomor_aju);
+        $escCmp = $koneksi->real_escape_string($cmp_id);
+        $clientPartner = trim($clientPartner);
+
+        $activePartner = null;
+        if (!empty($clientPartner)) {
+            $activePartner = [
+                'nama'  => $clientPartner,
+                'npwp'  => '',
+                'peran' => '9'
+            ];
+        }
+
+        if (!$activePartner && !empty($nomor_aju)) {
+            $qAct = $koneksi->query("SELECT nama_entitas, nomor_identitas, kode_entitas 
+                                     FROM bc_ceisa_entitas 
+                                     WHERE nomor_aju = '$escAju' 
+                                       AND kode_entitas NOT IN ('3', '7')
+                                       AND TRIM(IFNULL(nama_entitas, '')) != ''
+                                     ORDER BY FIELD(kode_entitas, '9', '5', '1', '8', '6', '2', '4', '10') ASC, seri ASC
+                                     LIMIT 1");
+            if ($qAct && $r = $qAct->fetch_assoc()) {
+                $activePartner = [
+                    'nama'  => trim($r['nama_entitas']),
+                    'npwp'  => trim($r['nomor_identitas'] ?? ''),
+                    'peran' => trim($r['kode_entitas'])
+                ];
+            }
+        }
+
+        $whereCmp = !empty($cmp_id) ? "(e.cmp_id = '$escCmp' OR e.cmp_id = '' OR e.cmp_id IS NULL)" : "1=1";
+        $qAll = $koneksi->query("SELECT e.nama_entitas, MAX(e.nomor_identitas) as nomor_identitas, MAX(e.kode_entitas) as kode_entitas, COUNT(DISTINCT e.nomor_aju) as total_aju
+                                 FROM bc_ceisa_entitas e
+                                 JOIN bc_ceisa_barang b ON b.nomor_aju = e.nomor_aju
+                                 WHERE $whereCmp
+                                   AND e.kode_entitas NOT IN ('3', '7')
+                                   AND TRIM(IFNULL(e.nama_entitas, '')) != ''
+                                 GROUP BY e.nama_entitas
+                                 ORDER BY total_aju DESC, e.nama_entitas ASC");
+        $partners = [];
+        if ($qAll) {
+            while ($r = $qAll->fetch_assoc()) {
+                $namaP = trim($r['nama_entitas']);
+                if (empty($namaP)) continue;
+                $partners[] = [
+                    'nama'      => $namaP,
+                    'npwp'      => trim($r['nomor_identitas'] ?? ''),
+                    'peran'     => trim($r['kode_entitas'] ?? ''),
+                    'total_aju' => intval($r['total_aju'])
+                ];
+            }
+        }
+
+        return [
+            'status'         => 'OK',
+            'active_partner' => $activePartner,
+            'partners'       => $partners
+        ];
+    }
+
+    /**
+     * 19. Ambil Data History Barang Staging (bc_ceisa_barang) dengan Prorata NW, GW, dan Price dari Dokumen Terakhir
+     */
+    function ceisa_get_staging_barang_picker($koneksi, $nomor_aju, $cmp_id, $partner = '', $search = '', $limit = 120) {
+        $escAju = $koneksi->real_escape_string($nomor_aju);
+        $escCmp = $koneksi->real_escape_string($cmp_id);
+        $escPartner = $koneksi->real_escape_string(trim($partner));
+        $escSearch = $koneksi->real_escape_string(trim($search));
+
+        $where = [];
+        if (!empty($cmp_id)) {
+            $where[] = "(b.cmp_id = '$escCmp' OR b.cmp_id = '' OR b.cmp_id IS NULL)";
+        }
+        if (!empty($nomor_aju)) {
+            $where[] = "b.nomor_aju != '$escAju'";
+        }
+        if (!empty($partner) && $partner !== 'ALL') {
+            $where[] = "EXISTS (
+                SELECT 1 FROM bc_ceisa_entitas e_sub 
+                WHERE e_sub.nomor_aju = b.nomor_aju 
+                  AND e_sub.kode_entitas NOT IN ('3', '7') 
+                  AND (e_sub.nama_entitas = '$escPartner' OR e_sub.nama_entitas LIKE '%$escPartner%' OR e_sub.nomor_identitas = '$escPartner')
+            )";
+        }
+        if (!empty($search)) {
+            $where[] = "(b.kode_barang LIKE '%$escSearch%' OR b.uraian LIKE '%$escSearch%' OR b.hs LIKE '%$escSearch%')";
+        }
+        $whereSql = !empty($where) ? implode(' AND ', $where) : '1=1';
+
+        $sql = "SELECT 
+                    b.kode_barang, b.uraian, b.hs, b.kode_satuan, b.merek, b.tipe, b.ukuran, b.spesifikasi_lain,
+                    b.kode_kemasan, b.jumlah_kemasan, b.jumlah_satuan, b.netto, b.bruto, b.volume,
+                    b.cif, b.cif_rupiah, b.fob, b.harga_satuan, b.harga_penyerahan, b.nilai_barang,
+                    b.kode_kategori_barang, b.kode_negara_asal, b.kode_guna_barang, b.kode_kondisi_barang,
+                    b.nomor_aju, b.seri_barang,
+                    IFNULL(h.tanggal_pernyataan, '') as tanggal_pernyataan,
+                    IFNULL(h.kode_dokumen, '') as kode_dokumen,
+                    IFNULL(e.nama_entitas, '') as partner_nama,
+                    IFNULL(e.nomor_identitas, '') as partner_npwp
+                FROM bc_ceisa_barang b
+                LEFT JOIN bc_ceisa_header h ON h.nomor_aju = b.nomor_aju
+                LEFT JOIN (
+                    SELECT nomor_aju, MAX(nama_entitas) as nama_entitas, MAX(nomor_identitas) as nomor_identitas
+                    FROM bc_ceisa_entitas
+                    WHERE kode_entitas NOT IN ('3', '7') AND TRIM(IFNULL(nama_entitas, '')) != ''
+                    GROUP BY nomor_aju
+                ) e ON e.nomor_aju = b.nomor_aju
+                WHERE $whereSql
+                ORDER BY IFNULL(h.tanggal_pernyataan, '0000-00-00') DESC, b.nomor_aju DESC, b.seri_barang ASC";
+
+        $res = $koneksi->query($sql);
+        $seen = [];
+        $items = [];
+        if ($res) {
+            while ($r = $res->fetch_assoc()) {
+                $kb = trim($r['kode_barang']);
+                if (empty($kb) || isset($seen[$kb])) continue;
+                $seen[$kb] = true;
+
+                $rawQty = floatval($r['jumlah_satuan'] ?: 1);
+                if ($rawQty <= 0) $rawQty = 1;
+
+                $netto = floatval($r['netto'] ?? 0);
+                $bruto = floatval($r['bruto'] ?? 0);
+                $nwUnit = round($netto / $rawQty, 4);
+                $gwUnit = $bruto > 0 ? round($bruto / $rawQty, 4) : round($nwUnit * 1.05, 4);
+
+                $priceUnit = floatval($r['harga_satuan'] ?? 0);
+                if ($priceUnit <= 0) {
+                    $cif = floatval($r['cif'] ?? 0);
+                    $hp  = floatval($r['harga_penyerahan'] ?? 0);
+                    if ($cif > 0) $priceUnit = round($cif / $rawQty, 4);
+                    elseif ($hp > 0) $priceUnit = round($hp / $rawQty, 4);
+                }
+
+                $kemasanUnit = round(floatval($r['jumlah_kemasan'] ?? 0) / $rawQty, 4);
+
+                $items[] = [
+                    'kode_barang'          => $kb,
+                    'uraian'               => $r['uraian'],
+                    'hs'                   => preg_replace('/[^0-9]/', '', $r['hs'] ?? ''),
+                    'kode_satuan'          => $r['kode_satuan'] ?: 'PCE',
+                    'merek'                => $r['merek'] ?: '-',
+                    'tipe'                 => $r['tipe'] ?: '-',
+                    'ukuran'               => $r['ukuran'] ?: '-',
+                    'spesifikasi_lain'     => $r['spesifikasi_lain'] ?: '-',
+                    'kode_kemasan'         => $r['kode_kemasan'] ?: 'PK',
+                    'kemasan_per_unit'     => $kemasanUnit,
+                    'nw_per_unit'          => $nwUnit,
+                    'gw_per_unit'          => $gwUnit,
+                    'price_per_unit'       => $priceUnit,
+                    'kode_negara_asal'     => $r['kode_negara_asal'] ?: '',
+                    'kode_kategori_barang' => $r['kode_kategori_barang'] ?: '',
+                    'kode_guna_barang'     => $r['kode_guna_barang'] ?: '1',
+                    'kode_kondisi_barang'  => $r['kode_kondisi_barang'] ?: '1',
+                    'last_aju'             => $r['nomor_aju'],
+                    'last_tanggal'         => $r['tanggal_pernyataan'],
+                    'last_dokumen'         => $r['kode_dokumen'],
+                    'last_partner'         => $r['partner_nama']
+                ];
+
+                if (count($items) >= $limit) break;
+            }
+        }
+
+        return ['status' => 'OK', 'data' => $items, 'total' => count($items)];
+    }
+
+    /**
+     * 20. Masukkan Barang Terpilih dari History Staging ke bc_ceisa_barang dengan Prorata NW, GW, & Price
+     */
+    function ceisa_insert_from_staging_history($koneksi, $nomor_aju, $items) {
+        $escAju = $koneksi->real_escape_string($nomor_aju);
+        if (empty($items) || !is_array($items)) {
+            return ['status' => 'ERROR', 'message' => 'Tidak ada barang yang dipilih.'];
+        }
+
+        $hRes = $koneksi->query("SELECT cmp_id, kode_dokumen, ndpbm FROM bc_ceisa_header WHERE nomor_aju = '$escAju' LIMIT 1");
+        if (!$hRes || !($hdr = $hRes->fetch_assoc())) {
+            return ['status' => 'ERROR', 'message' => 'Header AJU tidak ditemukan.'];
+        }
+        $cmp_id = $hdr['cmp_id'] ?? '';
+        $kodeDok = trim($hdr['kode_dokumen'] ?? '');
+        $cleanBc = preg_replace('/[^0-9]/', '', $kodeDok);
+        $isLocal = in_array($cleanBc, ['40', '41', '27', '25', '261', '262']);
+
+        $ndpbm = floatval($hdr['ndpbm'] ?? 1);
+        if ($ndpbm <= 0) $ndpbm = 1;
+
+        $maxSeri = intval($koneksi->query("SELECT MAX(seri_barang) FROM bc_ceisa_barang WHERE nomor_aju = '$escAju'")->fetch_row()[0] ?? 0);
+
+        $insStmt = $koneksi->prepare("INSERT INTO bc_ceisa_barang 
+            (cmp_id, nomor_aju, seri_barang, kode_barang, hs, uraian, merek, tipe, ukuran, spesifikasi_lain, 
+             kode_satuan, jumlah_satuan, kode_kemasan, jumlah_kemasan, netto, bruto, volume, cif, cif_rupiah, fob, harga_satuan, harga_penyerahan, nilai_barang, kode_guna_barang, kode_kondisi_barang, kode_negara_asal, kode_kategori_barang)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+
+        if (!$insStmt) {
+            return ['status' => 'ERROR', 'message' => 'Gagal menyiapkan query insert: ' . $koneksi->error];
+        }
+
+        $inserted = 0;
+        foreach ($items as $it) {
+            $maxSeri++;
+            $kb = trim($it['kode_barang'] ?? '');
+            if (empty($kb)) continue;
+
+            $hs = preg_replace('/[^0-9]/', '', trim($it['hs'] ?? ''));
+            $uraian = trim($it['uraian'] ?? $kb);
+            $merek = trim($it['merek'] ?? '-');
+            $tipe = trim($it['tipe'] ?? '-');
+            $ukuran = trim($it['ukuran'] ?? '-');
+            $spek = trim($it['spesifikasi_lain'] ?? '-');
+            $sat = trim($it['kode_satuan'] ?? 'PCE');
+            $kemasan = trim($it['kode_kemasan'] ?? 'PK');
+
+            $qty = floatval($it['jumlah_satuan'] ?? 1);
+            if ($qty <= 0) $qty = 1;
+
+            $nwUnit = floatval($it['nw_per_unit'] ?? 0);
+            $gwUnit = floatval($it['gw_per_unit'] ?? 0);
+            $priceUnit = floatval($it['price_per_unit'] ?? 0);
+            $kemasanUnit = floatval($it['kemasan_per_unit'] ?? 0);
+
+            // Prorata NW, GW, Price berdasarkan Qty baru
+            $netto = round($qty * $nwUnit, 4);
+            if ($netto <= 0) $netto = 1.0;
+            $bruto = round($qty * $gwUnit, 4);
+            if ($bruto <= 0) $bruto = round($netto * 1.05, 4);
+
+            $hargaSat = $priceUnit;
+            $cif = round($qty * $hargaSat, 2);
+            $cifRupiah = round($cif * $ndpbm, 2);
+            $fob = $cif;
+            $hargaPenyerahan = $isLocal ? $cifRupiah : $cif;
+            $nilaiBarang = $isLocal ? $cifRupiah : $cif;
+
+            $jmlKemas = max(1.0, round($qty * ($kemasanUnit > 0 ? $kemasanUnit : 1.0), 2));
+            $vol = 0.0;
+            $guna = !empty($it['kode_guna_barang']) ? $it['kode_guna_barang'] : '1';
+            $kondisi = !empty($it['kode_kondisi_barang']) ? $it['kode_kondisi_barang'] : '1';
+            $negaraAsal = !empty($it['kode_negara_asal']) ? $it['kode_negara_asal'] : '';
+            $kategori = !empty($it['kode_kategori_barang']) ? $it['kode_kategori_barang'] : '';
+
+            $insStmt->bind_param('ssissssssssdssddddddddsssss',
+                $cmp_id, $nomor_aju, $maxSeri, $kb, $hs, $uraian, $merek, $tipe, $ukuran, $spek,
+                $sat, $qty, $kemasan, $jmlKemas, $netto, $bruto, $vol, $cif, $cifRupiah, $fob, $hargaSat, $hargaPenyerahan, $nilaiBarang, $guna, $kondisi, $negaraAsal, $kategori
+            );
+            $insStmt->execute();
+            $inserted++;
+        }
+        $insStmt->close();
+
+        ceisa_sync_header_totals($koneksi, $nomor_aju);
+
+        return [
+            'status' => 'OK',
+            'message' => "Berhasil menambahkan $inserted barang dari history staging ke dokumen AJU ini!",
             'inserted_count' => $inserted
         ];
     }

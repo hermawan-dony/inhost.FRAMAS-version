@@ -15,6 +15,12 @@ if (session_status() == PHP_SESSION_NONE) {
 require_once __DIR__ . '/koneksi.php';
 require_once __DIR__ . '/GoogleAuthenticator.php';
 
+if (empty($_SESSION['user_id']) || empty($_SESSION['company_cmp_id'])) {
+    http_response_code(401);
+    echo json_encode(['status' => 'ERROR', 'message' => 'Unauthorized. Silakan login terlebih dahulu.']);
+    exit;
+}
+
 // Auto check / add column secret_mfa_insw jika belum ada di database
 $chkColMfaInsw = $koneksi->query("SHOW COLUMNS FROM bc_ceisa_company LIKE 'secret_mfa_insw'");
 if ($chkColMfaInsw && $chkColMfaInsw->num_rows === 0) {
@@ -32,7 +38,7 @@ if ($chkColInsw && $chkColInsw->num_rows === 0) {
 
 $action = $_REQUEST['action'] ?? 'get_otp';
 $type = strtolower(trim($_REQUEST['type'] ?? 'ceisa')); // 'ceisa' atau 'insw'
-$isAdmin = !empty($_SESSION['is_admin']) || (isset($_REQUEST['is_admin']) && $_REQUEST['is_admin'] === '1');
+$isAdmin = !empty($_SESSION['is_super_admin']) || !empty($_SESSION['is_admin']);
 $cmp_id = trim($_REQUEST['cmp_id'] ?? ($_SESSION['company_cmp_id'] ?? ($_SESSION['cmp_id'] ?? '')));
 
 // Keamanan: Jika bukan admin dan ada session company, paksa cmp_id ke session perusahaan
@@ -55,14 +61,25 @@ if (empty($cmp_id)) {
 // -------------------------------------------------------------
 if ($action === 'list_companies') {
     $list = [];
-    $whereSql = $isAdmin ? "WHERE is_active = 1" : "WHERE cmp_id = '" . $koneksi->real_escape_string($cmp_id) . "'";
+    // Prepared statement digunakan di bawah sesuai $isAdmin
     
     // Validasi ketat: Jangan fallback antar sistem pabean yang berbeda!
     $hasSecretExpr = ($type === 'insw') 
         ? "IF(secret_mfa_insw IS NOT NULL AND secret_mfa_insw != '', 1, 0)" 
         : "IF(secret_mfa IS NOT NULL AND secret_mfa != '', 1, 0)";
 
-    $res = $koneksi->query("SELECT cmp_id, cmp_name, npwp, username_ceisa, insw_client_id, $hasSecretExpr as has_secret FROM bc_ceisa_company $whereSql ORDER BY cmp_name ASC");
+    $res = null;
+    $stmtList = null;
+    if ($isAdmin) {
+        $res = $koneksi->query("SELECT cmp_id, cmp_name, npwp, username_ceisa, insw_client_id, $hasSecretExpr as has_secret FROM bc_ceisa_company WHERE is_active = 1 ORDER BY cmp_name ASC");
+    } else {
+        $stmtList = $koneksi->prepare("SELECT cmp_id, cmp_name, npwp, username_ceisa, insw_client_id, $hasSecretExpr as has_secret FROM bc_ceisa_company WHERE cmp_id = ? ORDER BY cmp_name ASC");
+        if ($stmtList) {
+            $stmtList->bind_param("s", $cmp_id);
+            $stmtList->execute();
+            $res = $stmtList->get_result();
+        }
+    }
     if ($res) {
         while ($r = $res->fetch_assoc()) {
             $userDisplay = ($type === 'insw')
@@ -77,6 +94,9 @@ if ($action === 'list_companies') {
                 'has_secret' => (bool)$r['has_secret']
             ];
         }
+    }
+    if ($stmtList) {
+        $stmtList->close();
     }
     echo json_encode(['status' => 'OK', 'type' => $type, 'companies' => $list]);
     exit;

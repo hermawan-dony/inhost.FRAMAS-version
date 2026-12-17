@@ -209,9 +209,130 @@ if ($isFramasMultiPlant && ($sessionCmpId === 'ALL' || $sessionCmpId === 'SYSTEM
 }
 
 // -------------------------------------------------------------
-// 3. AJAX ENDPOINTS
+// 3. AJAX ENDPOINTS & HELPERS
 // -------------------------------------------------------------
+function buildDeptReqPrefixSlug($deptPemohon) {
+    $d = trim((string)$deptPemohon);
+    if ($d === '' || strcasecmp($d, 'ALL') === 0) $d = 'GENERAL';
+    $slug = strtoupper(preg_replace('/[^A-Za-z0-9]+/', '-', $d));
+    $slug = trim($slug, '-');
+    return $slug !== '' ? $slug : 'GENERAL';
+}
+
+function generateNextDeptReqNo($koneksi, $deptPemohon, $reqDate = '') {
+    $deptSlug = buildDeptReqPrefixSlug($deptPemohon);
+    $dateYmd  = trim((string)$reqDate);
+    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateYmd)) {
+        $dateYmd = date('Y-m-d');
+    }
+    $prefix    = "{$deptSlug}-{$dateYmd}-";
+    $escPrefix = $koneksi->real_escape_string($prefix);
+
+    $maxSeq = 0;
+    $qLast = $koneksi->query("SELECT req_no FROM bc_issue_dept_req_hdr WHERE req_no LIKE '{$escPrefix}%'");
+    if ($qLast) {
+        while ($rL = $qLast->fetch_assoc()) {
+            $rn = (string)($rL['req_no'] ?? '');
+            if (strpos($rn, $prefix) === 0) {
+                $tail = substr($rn, strlen($prefix));
+                if (preg_match('/^\d+$/', $tail)) {
+                    $num = (int)$tail;
+                    if ($num > $maxSeq) $maxSeq = $num;
+                }
+            }
+        }
+    }
+    $nextSeq = $maxSeq + 1;
+    $seqPad  = str_pad((string)$nextSeq, 3, '0', STR_PAD_LEFT);
+    // Pastikan <= 50 char (req_no varchar(50))
+    $maxSlugLen = max(4, 50 - 1 - strlen($dateYmd) - 1 - strlen($seqPad));
+    if (strlen($deptSlug) > $maxSlugLen) {
+        $deptSlug = rtrim(substr($deptSlug, 0, $maxSlugLen), '-');
+    }
+    return "{$deptSlug}-{$dateYmd}-{$seqPad}";
+}
+
 $action = $_REQUEST['action'] ?? '';
+
+// --- A0. PREVIEW AUTO REQ_NO (DEPT-YYYY-MM-DD-SEQ) ---
+if ($action === 'preview_req_no') {
+    header('Content-Type: application/json; charset=utf-8');
+    $dept = trim($_GET['dept'] ?? 'Maintenance');
+    $reqDate = trim($_GET['req_date'] ?? date('Y-m-d'));
+    echo json_encode([
+        'status' => 'OK',
+        'req_no' => generateNextDeptReqNo($koneksi, $dept, $reqDate)
+    ]);
+    exit;
+}
+
+// --- A1. LOOKUP PREFILL ITEMS DARI MASTER BARANG (KLIK KANAN -> REQUEST TRANSFER PLANT) ---
+if ($action === 'lookup_prefill_items') {
+    header('Content-Type: application/json; charset=utf-8');
+    $raw  = file_get_contents('php://input');
+    $post = json_decode($raw, true) ?: $_POST;
+    $plantAsal = trim($post['plant_asal'] ?? 'FRM-1');
+    if ($plantAsal === '' || $plantAsal === 'ALL' || $plantAsal === 'SYSTEM') $plantAsal = 'FRM-1';
+    $inItems   = $post['items'] ?? [];
+    if (!is_array($inItems)) $inItems = [];
+
+    $escPlant = $koneksi->real_escape_string($plantAsal);
+    $out = [];
+    foreach ($inItems as $it) {
+        $kd = trim((string)($it['kode_barang'] ?? ''));
+        if ($kd === '') continue;
+        $escKd = $koneksi->real_escape_string($kd);
+
+        // Ambil info Master Material sebagai dasar
+        $mRow = null;
+        $qMat1 = $koneksi->query("SELECT KODE_BARANG, URAIAN, KLAS, KODE_SATUAN, POS_TARIF FROM bc_material WHERE cmp_id = '{$escPlant}' AND KODE_BARANG = '{$escKd}' LIMIT 1");
+        if ($qMat1) $mRow = $qMat1->fetch_assoc();
+        if (!$mRow) {
+            $qMat2 = $koneksi->query("SELECT KODE_BARANG, URAIAN, KLAS, KODE_SATUAN, POS_TARIF FROM bc_material WHERE KODE_BARANG = '{$escKd}' LIMIT 1");
+            if ($qMat2) $mRow = $qMat2->fetch_assoc();
+        }
+
+        // Cari dokumen pemasukan pabean terbaru (prioritas di plant_asal, lalu plant Framas lain)
+        $bRow = null;
+        $qB = $koneksi->query("
+            SELECT cmp_id, BC, NOMOR_DAFTAR, TANGGAL_DAFTAR, NOMOR_AJU, SERI_BARANG, POS_TARIF, NO_BUKTI, UNIT
+            FROM bc_1ab2
+            WHERE KODE_BARANG = '{$escKd}'
+              AND (AB IN ('A', 'M') OR AB = '' OR AB IS NULL)
+              AND NOMOR_AJU IS NOT NULL AND TRIM(NOMOR_AJU) != ''
+            ORDER BY (CASE WHEN cmp_id = '{$escPlant}' THEN 0 ELSE 1 END) ASC, TANGGAL_DAFTAR DESC, SERI_BARANG ASC
+            LIMIT 1
+        ");
+        if ($qB) $bRow = $qB->fetch_assoc();
+
+        $klasVal = trim((string)($mRow['KLAS'] ?? ($it['klas'] ?? 'General')));
+        $namaVal = trim((string)($mRow['URAIAN'] ?? ($it['nama_barang'] ?? $kd)));
+        $satVal  = trim((string)($mRow['KODE_SATUAN'] ?? ($it['sat'] ?? ($bRow['UNIT'] ?? 'PCE'))));
+        $isProd  = in_array($klasVal, ['Finished Goods', 'Mold', 'Work In Progress'], true) || stripos($namaVal, 'REGRIND') !== false;
+
+        $qtyReqVal = (float)($it['qty_req'] ?? 1);
+        $out[] = [
+            'kode_barang'         => $kd,
+            'nama_barang'         => $namaVal,
+            'sat'                 => $satVal !== '' ? $satVal : 'PCE',
+            'klas'                => $klasVal !== '' ? $klasVal : 'General',
+            'qty_req'             => $qtyReqVal > 0 ? $qtyReqVal : 1,
+            'source_type'         => $bRow ? 'bc_1ab2' : 'bc_material',
+            'ref_bc'              => $bRow['BC'] ?? '',
+            'ref_no_daftar'       => $bRow['NOMOR_DAFTAR'] ?? '',
+            'ref_tgl_daftar'      => $bRow['TANGGAL_DAFTAR'] ?? '',
+            'ref_seri_barang'     => (int)($bRow['SERI_BARANG'] ?? 1),
+            'ref_nomor_aju'       => $bRow['NOMOR_AJU'] ?? '',
+            'ref_hs'              => trim((string)($bRow['POS_TARIF'] ?? ($mRow['POS_TARIF'] ?? ($it['pos_tarif'] ?? '')))),
+            'ref_no_bukti'        => $bRow['NO_BUKTI'] ?? '',
+            'is_internal_produce' => $isProd ? 1 : 0,
+            'note'                => trim((string)($it['note'] ?? ''))
+        ];
+    }
+
+    echo json_encode(['status' => 'OK', 'data' => $out]);
+    exit;
+}
 
 // --- A. LIST PERMINTAAN BARANG ---
 if ($action === 'list') {
@@ -223,7 +344,8 @@ if ($action === 'list') {
     $plantTujuan = trim($_GET['plant_tujuan'] ?? '');
     $h2hFilter   = trim($_GET['h2h'] ?? '');
     $page        = max(1, (int)($_GET['page'] ?? 1));
-    $limit       = max(10, min(100, (int)($_GET['limit'] ?? 20)));
+    $limitRaw    = strtolower(trim($_GET['limit'] ?? '200'));
+    $limit       = ($limitRaw === 'all') ? 2000 : max(10, min(2000, (int)$limitRaw));
     $offset      = ($page - 1) * $limit;
 
     $where = [$cmpFilterHdr];
@@ -293,9 +415,19 @@ if ($action === 'list') {
         }
     }
 
+    // Hitung jumlah permintaan per departemen pemohon
+    $deptCounts = [];
+    $qDeptCnt = $koneksi->query("SELECT COALESCE(NULLIF(TRIM(dept_pemohon),''), NULLIF(TRIM(dept_fr),''), 'General') AS dname, COUNT(*) AS cnt FROM bc_issue_dept_req_hdr WHERE {$cmpFilterHdr} GROUP BY dname");
+    if ($qDeptCnt) {
+        while ($dc = $qDeptCnt->fetch_assoc()) {
+            $deptCounts[$dc['dname']] = (int)$dc['cnt'];
+        }
+    }
+
     echo json_encode([
         'status' => 'OK',
         'kpi' => $kpiRes,
+        'dept_counts' => $deptCounts,
         'total' => $totalFiltered,
         'page' => $page,
         'limit' => $limit,
@@ -367,14 +499,14 @@ if ($action === 'search_goods') {
     } elseif (!empty($dept)) {
         $dLower = strtolower($dept);
         if (strpos($dLower, 'maint') !== false) {
-            $klasCond1ab2 = " AND (b.KLAS IN ('Machine', 'Part Machine', 'Tools', 'Factory Equipment') OR b.URAIAN LIKE '%MESIN%' OR b.URAIAN LIKE '%BEARING%' OR b.URAIAN LIKE '%PART%') ";
-            $klasCondMat  = " AND (m.KLAS IN ('Machine', 'Part Machine', 'Tools', 'Factory Equipment') OR m.URAIAN LIKE '%MESIN%' OR m.URAIAN LIKE '%BEARING%' OR m.URAIAN LIKE '%PART%') ";
+            $klasCond1ab2 = " AND (b.KLAS IN ('Machine', 'Sparepart', 'Part Machine', 'Tools', 'Factory Equipment') OR b.URAIAN LIKE '%MESIN%' OR b.URAIAN LIKE '%BEARING%' OR b.URAIAN LIKE '%PART%') ";
+            $klasCondMat  = " AND (m.KLAS IN ('Machine', 'Sparepart', 'Part Machine', 'Tools', 'Factory Equipment') OR m.URAIAN LIKE '%MESIN%' OR m.URAIAN LIKE '%BEARING%' OR m.URAIAN LIKE '%PART%') ";
         } elseif (strpos($dLower, 'mold') !== false) {
             $klasCond1ab2 = " AND (b.KLAS IN ('Mold', 'Tools') OR b.URAIAN LIKE '%MOLD%' OR b.URAIAN LIKE '%INJECTION%') ";
             $klasCondMat  = " AND (m.KLAS IN ('Mold', 'Tools') OR m.URAIAN LIKE '%MOLD%' OR m.URAIAN LIKE '%INJECTION%') ";
         } elseif (strpos($dLower, 'prod') !== false) {
-            $klasCond1ab2 = " AND (b.KLAS IN ('Raw Materials', 'Finished Goods', 'Work In Progress', 'Consumables')) ";
-            $klasCondMat  = " AND (m.KLAS IN ('Raw Materials', 'Finished Goods', 'Work In Progress', 'Consumables')) ";
+            $klasCond1ab2 = " AND (b.KLAS IN ('Raw Materials', 'Finished Goods', 'Work In Progress')) ";
+            $klasCondMat  = " AND (m.KLAS IN ('Raw Materials', 'Finished Goods', 'Work In Progress')) ";
         }
     }
 
@@ -413,7 +545,7 @@ if ($action === 'search_goods') {
                 $isSelfProduce = in_array($r['KLAS'], ['Finished Goods', 'Mold', 'Work In Progress']) || stripos($r['URAIAN'], 'REGRIND') !== false;
                 $results[] = [
                     'source'              => 'bc_1ab2',
-                    'source_label'        => 'Pabean (bc_1ab2)',
+                    'source_label'        => 'IT Inventory',
                     'badge_class'         => 'badge-source-pabean',
                     'kode_barang'         => $r['KODE_BARANG'],
                     'nama_barang'         => $r['URAIAN'],
@@ -444,7 +576,7 @@ if ($action === 'search_goods') {
         }
         $sqlMat = "SELECT m.KODE_BARANG, m.URAIAN, m.KLAS, m.KODE_SATUAN, m.POS_TARIF, m.UNIT_PRICE, m.PARENT
                    FROM bc_material m
-                   WHERE 1=1 {$whereSearchMat} {$klasCondMat}
+                   WHERE (m.AKTIF IS NULL OR TRIM(m.AKTIF) = '' OR UPPER(TRIM(m.AKTIF)) <> 'N') {$whereSearchMat} {$klasCondMat}
                    ORDER BY m.KLAS ASC, m.KODE_BARANG ASC
                    LIMIT 40";
         $resMat = $koneksi->query($sqlMat);
@@ -584,19 +716,16 @@ if ($action === 'save') {
         $id = bin2hex(random_bytes(16));
     }
 
-    // Auto-generate nomor BPPB jika kosong (format: BPPB-[ASAL]-[TUJUAN]-[YYMM]-[SEQ])
+    // Auto-generate nomor BPPB jika kosong atau jika baris baru sudah ada yg pakai nomor tsb
+    // Format resmi: <NAMA_DEPARTEMEN>-<YYYY-MM-DD>-<SEQ> (contoh: MAINTENANCE-2026-12-02-001)
     if (empty($reqNo)) {
-        $paCode = str_replace('-', '', $plantAsal);
-        $ptCode = str_replace('-', '', $plantTujuan);
-        $prefix = "BPPB-{$paCode}-{$ptCode}-" . date('ym') . "-";
-        $qLast = $koneksi->query("SELECT req_no FROM bc_issue_dept_req_hdr WHERE req_no LIKE '{$prefix}%' ORDER BY req_no DESC LIMIT 1");
-        $nextSeq = 1;
-        if ($qLast && $rL = $qLast->fetch_assoc()) {
-            $parts = explode('-', $rL['req_no']);
-            $lastNum = (int)end($parts);
-            $nextSeq = $lastNum + 1;
+        $reqNo = generateNextDeptReqNo($koneksi, $deptPemohon, $reqDate);
+    } elseif ($isNew) {
+        $escChkNo = $koneksi->real_escape_string($reqNo);
+        $qDup = $koneksi->query("SELECT id FROM bc_issue_dept_req_hdr WHERE req_no = '{$escChkNo}' LIMIT 1");
+        if ($qDup && $qDup->num_rows > 0) {
+            $reqNo = generateNextDeptReqNo($koneksi, $deptPemohon, $reqDate);
         }
-        $reqNo = $prefix . str_pad($nextSeq, 4, '0', STR_PAD_LEFT);
     }
 
     $escId          = $koneksi->real_escape_string($id);
@@ -671,7 +800,7 @@ if ($action === 'save') {
 
             if (empty($kd) || $qtyReq <= 0) continue;
 
-            $stmtDtl->bind_param("ssssissssdddsssssisssisss",
+            $stmtDtl->bind_param("ssssissssdddsssssississs",
                 $escCmp, $dtlId, $id, $reqNo, $seq,
                 $kd, $nm, $sat, $iKlas,
                 $qtyReq, $qtyReq, $qtyAppr,
@@ -1229,220 +1358,306 @@ if ($action === 'print_bppb') {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Department Request — Permintaan Pengeluaran Barang</title>
-    <!-- Fonts & Icons -->
+    <title>Department Request — Permintaan Pengeluaran & Transfer Antar Plant</title>
+    <!-- Fonts & Icons (Selaras ?tab=inv_material) -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&family=Source+Sans+Pro:wght@300;400;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/all.min.css">
-    <!-- SweetAlert2 -->
+    <link rel="stylesheet" href="/assets/ant_grid.css?v=<?= @filemtime(__DIR__ . '/assets/ant_grid.css') ?: '1' ?>">
+    <!-- SweetAlert2 & Grid/Excel -->
     <script src="/assets/sweetalert2.all.min.js"></script>
-    <link rel="stylesheet" href="/assets/sweetalert2.min.css">
+    <script src="/assets/sweetalert-theme.js"></script>
+    <script src="/assets/xlsx.full.min.js"></script>
+    <script src="/assets/ant_grid.js?v=<?= @filemtime(__DIR__ . '/assets/ant_grid.js') ?: '1' ?>"></script>
 
     <style>
-        :root {
+        :root, html[data-theme='light'], body[data-theme='light'] {
+            --bg-base: #f0f2f5;
             --bg-page: #f0f2f5;
             --bg-card: #ffffff;
             --text-main: #262626;
             --text-muted: #8c8c8c;
-            --border-color: #d9d9d9;
+            --border-color: #e8e8e8;
+            --border-input: #d9d9d9;
             --primary: #1890ff;
             --primary-hover: #40a9ff;
             --success: #52c41a;
-            --warning: #fa8c16;
-            --danger: #f5222d;
+            --warning: #faad14;
+            --danger: #ff4d4f;
             --purple: #722ed1;
-            --row-hover: #fafafa;
+            --table-hover: #f0f7ff;
+            --table-head-bg: #fafafa;
+            --row-hover: #f0f7ff;
+            color-scheme: light;
         }
-        body[data-theme="dark"] {
+        [data-theme='dark'], html[data-theme='dark'], body[data-theme='dark'] {
+            --bg-base: #141414;
             --bg-page: #141414;
             --bg-card: #1f1f1f;
-            --text-main: #e6e6e6;
-            --text-muted: #8c8c8c;
+            --text-main: rgba(255, 255, 255, 0.85);
+            --text-muted: rgba(255, 255, 255, 0.45);
             --border-color: #303030;
+            --border-input: #434343;
             --primary: #177ddc;
-            --primary-hover: #3c9ae8;
+            --primary-hover: #1890ff;
             --success: #49aa19;
-            --warning: #d87a16;
-            --danger: #d32029;
+            --warning: #d89614;
+            --danger: #a61d24;
             --purple: #642ab5;
-            --row-hover: #262626;
+            --table-hover: #262638;
+            --table-head-bg: #1d1d1d;
+            --row-hover: #262638;
+            color-scheme: dark !important;
         }
-
-        * { box-sizing: border-box; }
-        body {
-            margin: 0;
-            padding: 12px 16px;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-            font-size: 12px;
+        [data-theme='dark'] select, [data-theme='dark'] input {
+            background-color: var(--bg-card);
             color: var(--text-main);
-            background-color: var(--bg-page);
+            border-color: var(--border-color);
+        }
+        [data-theme='dark'] select option {
+            background: #1f1f1f;
+            color: #fff;
         }
 
-        /* TOOLBAR HEADER */
-        .page-header {
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            font-family: 'Poppins', 'Source Sans Pro', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+            background-color: var(--bg-base);
+            color: var(--text-main);
+            font-size: 10.5px;
+            line-height: 1.45;
+            padding: 6px 10px;
+            -webkit-font-smoothing: antialiased;
+        }
+
+        /* CARD & HEADER ENTERPRISE (Mirip ?tab=inv_material) */
+        .ant-card {
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 3px;
+            padding: 6px 10px;
+            box-shadow: 0 1px 2px rgba(0,0,0,0.02);
+        }
+        .ant-card-head {
+            min-height: 36px;
             display: flex;
             align-items: center;
             justify-content: space-between;
-            background: var(--bg-card);
-            border: 1px solid var(--border-color);
-            border-radius: 6px;
-            padding: 10px 14px;
-            margin-bottom: 12px;
+            border-bottom: 1px solid var(--border-color);
+            padding-bottom: 6px;
+            margin-bottom: 8px;
+            flex-wrap: wrap;
+            gap: 6px;
         }
-        .header-title-wrap {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-        }
-        .header-icon {
-            width: 34px;
-            height: 34px;
-            border-radius: 6px;
-            background: rgba(24, 144, 255, 0.12);
-            color: var(--primary);
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-size: 16px;
-        }
-        .header-text h1 {
-            margin: 0;
-            font-size: 15px;
-            font-weight: 700;
+        .ant-card-title {
+            font-size: 12px;
+            font-weight: 600;
             color: var(--text-main);
-        }
-        .header-text p {
-            margin: 2px 0 0 0;
-            font-size: 11px;
-            color: var(--text-muted);
-        }
-
-        /* KPI CHIPS */
-        .kpi-strip {
             display: flex;
-            gap: 8px;
-            margin-bottom: 12px;
-            overflow-x: auto;
-        }
-        .kpi-chip {
-            background: var(--bg-card);
-            border: 1px solid var(--border-color);
-            border-radius: 6px;
-            padding: 6px 12px;
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            cursor: pointer;
-            transition: all 0.2s;
-            user-select: none;
-            white-space: nowrap;
-        }
-        .kpi-chip:hover { border-color: var(--primary); }
-        .kpi-chip.active {
-            border-color: var(--primary);
-            background: rgba(24, 144, 255, 0.08);
-            box-shadow: 0 0 0 1px var(--primary);
-        }
-        .kpi-label { font-size: 11px; font-weight: 600; color: var(--text-muted); }
-        .kpi-val { font-size: 13px; font-weight: 800; color: var(--text-main); }
-        .kpi-val.pending { color: var(--warning); }
-        .kpi-val.approved { color: var(--primary); }
-        .kpi-val.completed { color: var(--success); }
-        .kpi-val.rejected { color: var(--danger); }
-
-        /* BUTTONS */
-        .btn-action {
-            display: inline-flex;
             align-items: center;
             gap: 6px;
-            height: 30px;
-            padding: 0 12px;
-            font-size: 11.5px;
-            font-weight: 600;
-            border-radius: 4px;
-            border: 1px solid transparent;
-            cursor: pointer;
-            transition: all 0.2s;
-            text-decoration: none;
         }
-        .btn-primary { background: var(--primary); color: #fff; }
-        .btn-primary:hover { background: var(--primary-hover); }
-        .btn-default { background: var(--bg-card); border-color: var(--border-color); color: var(--text-main); }
-        .btn-default:hover { border-color: var(--primary); color: var(--primary); }
-        .btn-success { background: var(--success); color: #fff; }
-        .btn-danger { background: var(--danger); color: #fff; }
+        .ant-toolbar { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
 
-        /* FILTER BAR */
-        .filter-bar {
+        /* BUTTONS */
+        .ant-btn, .btn-action {
+            font-family: inherit;
+            font-size: 10px;
+            height: 24px;
+            padding: 0 9px;
+            border-radius: 2px;
+            border: 1px solid var(--border-input);
+            background: var(--bg-card);
+            color: var(--text-main);
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            font-weight: 500;
+            line-height: 1.4;
+            transition: all .18s;
+            text-decoration: none;
+            white-space: nowrap;
+        }
+        .ant-btn:hover, .btn-action:hover { border-color: var(--primary); color: var(--primary); }
+        .ant-btn-primary, .btn-primary { background: var(--primary); color: #fff; border-color: var(--primary); font-weight: 600; }
+        .ant-btn-primary:hover, .btn-primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); color: #fff; }
+        .ant-btn-success, .btn-success { background: var(--success); color: #fff; border-color: var(--success); font-weight: 600; }
+        .ant-btn-success:hover, .btn-success:hover { background: #389e0d; border-color: #389e0d; color: #fff; }
+        .btn-default { background: var(--bg-card); border-color: var(--border-input); color: var(--text-main); }
+        .btn-danger { background: var(--danger); color: #fff; border-color: var(--danger); }
+        .btn-danger:hover { background: #cf1322; border-color: #cf1322; color: #fff; }
+        .ant-btn-sm { height: 20px; padding: 0 6px; font-size: 9.5px; border-radius: 2px; }
+
+        /* FILTER PANEL (Mirip ?tab=inv_material) */
+        .filter-panel {
+            background: var(--bg-base);
+            border: 1px solid var(--border-color);
+            border-radius: 3px;
+            padding: 5px 8px;
+            margin-bottom: 6px;
             display: flex;
             align-items: center;
             gap: 8px;
             flex-wrap: wrap;
-            margin-bottom: 12px;
-            background: var(--bg-card);
-            border: 1px solid var(--border-color);
-            border-radius: 6px;
-            padding: 8px 12px;
+            font-size: 10px;
         }
-        .search-box {
-            position: relative;
-            flex: 1;
-            min-width: 220px;
-        }
-        .search-box input {
-            width: 100%;
-            height: 30px;
-            padding: 0 28px 0 10px;
-            border: 1px solid var(--border-color);
-            border-radius: 4px;
-            background: var(--bg-card);
-            color: var(--text-main);
-            font-size: 11.5px;
-        }
-        .search-box i {
-            position: absolute;
-            right: 8px;
-            top: 50%;
-            transform: translateY(-50%);
+        .filter-panel label {
+            font-size: 9.5px;
+            font-weight: 600;
+            text-transform: uppercase;
             color: var(--text-muted);
+            white-space: nowrap;
         }
-        .form-select-sm {
-            height: 30px;
-            padding: 0 8px;
-            border: 1px solid var(--border-color);
-            border-radius: 4px;
+        .form-control, .form-select-sm {
+            font-family: inherit;
+            font-size: 10px;
+            height: 24px;
+            padding: 1px 7px;
+            border-radius: 2px;
+            border: 1px solid var(--border-input);
             background: var(--bg-card);
             color: var(--text-main);
-            font-size: 11.5px;
+            outline: none;
         }
+        .form-control:focus, .form-select-sm:focus { border-color: var(--primary); }
 
-        /* TABLE */
-        .card-table-wrap {
-            background: var(--bg-card);
-            border: 1px solid var(--border-color);
-            border-radius: 6px;
-            overflow: hidden;
+        /* KPI CARDS & DEPT FILTER BAR (Mirip ?tab=inv_material) */
+        .kpi-container {
+            display: flex;
+            gap: 6px;
+            margin-bottom: 6px;
+            flex-wrap: wrap;
+            align-items: center;
         }
-        table.custom-table {
+        .kpi-chip {
+            background: var(--bg-base);
+            border: 1px solid var(--border-color);
+            border-radius: 3px;
+            padding: 3px 9px;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            cursor: pointer;
+            transition: all 0.15s ease;
+            user-select: none;
+            white-space: nowrap;
+        }
+        .kpi-chip:hover { border-color: var(--primary); background: rgba(24,144,255,0.05); }
+        .kpi-chip.active {
+            border-color: var(--primary);
+            background: #e6f7ff;
+            box-shadow: 0 0 0 1px var(--primary);
+        }
+        [data-theme="dark"] .kpi-chip.active { background: rgba(23,125,220,0.22); }
+        .kpi-label { font-size: 9.5px; font-weight: 600; color: var(--text-muted); text-transform: uppercase; }
+        .kpi-val { font-size: 12px; font-weight: 700; color: var(--text-main); }
+        .kpi-val.pending { color: #d46b08; }
+        .kpi-val.approved { color: #096dd9; }
+        .kpi-val.completed { color: #389e0d; }
+        .kpi-val.rejected { color: #cf1322; }
+
+        .kpi-dept-bar {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 5px;
+            margin-bottom: 6px;
+            padding: 4px 8px;
+            background: var(--bg-base);
+            border: 1px solid var(--border-color);
+            border-radius: 3px;
+        }
+        .kpi-dept-label {
+            font-size: 9.5px;
+            font-weight: 700;
+            color: var(--text-muted);
+            text-transform: uppercase;
+            margin-right: 2px;
+            white-space: nowrap;
+        }
+        .dept-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            padding: 2px 7px;
+            border-radius: 3px;
+            border: 1px solid var(--border-color);
+            background: var(--bg-card);
+            color: var(--text-main);
+            font-size: 9.5px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.15s;
+            user-select: none;
+        }
+        .dept-pill:hover { border-color: var(--primary); color: var(--primary); }
+        .dept-pill.active {
+            background: #1890ff;
+            border-color: #1890ff;
+            color: #fff !important;
+        }
+        .dept-pill.active i, .dept-pill.active span { color: #fff !important; }
+
+        /* TABLE ENTERPRISE (?tab=inv_material .ant-table) */
+        .table-responsive {
+            max-height: calc(100vh - 210px);
+            overflow: auto;
+            border: 1px solid var(--border-color);
+            border-radius: 3px;
+            background: var(--bg-card);
+        }
+        .ant-table {
             width: 100%;
             border-collapse: collapse;
+            font-size: 10px;
             text-align: left;
         }
-        table.custom-table th {
-            background: #fafafa;
-            color: #595959;
+        .ant-table th {
+            position: sticky;
+            top: 0;
+            background: var(--bg-base);
+            color: var(--text-main);
+            border-bottom: 1px solid var(--border-color);
+            padding: 5px 7px;
+            font-size: 9.5px;
             font-weight: 700;
-            font-size: 11px;
-            padding: 8px 10px;
+            white-space: nowrap;
+            z-index: 2;
+        }
+        .ant-table td {
+            padding: 4px 7px;
+            border-bottom: 1px solid var(--border-color);
+            white-space: nowrap;
+            vertical-align: middle;
+        }
+        .ant-table tbody tr:hover td { background-color: var(--table-hover); }
+        .ant-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 3px;
+            font-size: 9px;
+            font-weight: 600;
+            padding: 1px 6px;
+            border-radius: 2px;
+        }
+
+        /* TABLE IN MODAL */
+        table.custom-table { width: 100%; border-collapse: collapse; text-align: left; font-size: 10.5px; }
+        table.custom-table th {
+            background: var(--bg-base);
+            color: var(--text-main);
+            font-weight: 700;
+            font-size: 10px;
+            padding: 6px 8px;
             border-bottom: 1px solid var(--border-color);
             white-space: nowrap;
         }
-        body[data-theme="dark"] table.custom-table th {
-            background: #222;
-            color: #bbb;
-        }
         table.custom-table td {
-            padding: 8px 10px;
+            padding: 5px 8px;
             border-bottom: 1px solid var(--border-color);
-            font-size: 11.5px;
+            font-size: 10.5px;
             vertical-align: middle;
         }
         table.custom-table tbody tr:hover { background-color: var(--row-hover); }
@@ -1452,9 +1667,9 @@ if ($action === 'print_bppb') {
             display: inline-flex;
             align-items: center;
             gap: 4px;
-            padding: 2px 7px;
-            border-radius: 4px;
-            font-size: 10px;
+            padding: 1.5px 6px;
+            border-radius: 3px;
+            font-size: 9.5px;
             font-weight: 700;
             line-height: 14px;
         }
@@ -1462,102 +1677,137 @@ if ($action === 'print_bppb') {
         .status-approved { background: #e6f7ff; color: #096dd9; border: 1px solid #91d5ff; }
         .status-completed { background: #f6ffed; color: #389e0d; border: 1px solid #b7eb8f; }
         .status-rejected { background: #fff1f0; color: #cf1322; border: 1px solid #ffa39e; }
-        .status-draft { background: #f5f5f5; color: #8c8c8c; border: 1px solid #d9d9d9; }
+        .status-draft { background: #f5f5f5; color: #595959; border: 1px solid #d9d9d9; }
 
         /* SOURCE BADGES */
         .badge-source-pabean { background: #e6f7ff; color: #1890ff; border: 1px solid #91d5ff; padding: 1px 5px; border-radius: 3px; font-size: 9px; font-weight: 700; }
         .badge-source-issue { background: #fff7e6; color: #fa8c16; border: 1px solid #ffd591; padding: 1px 5px; border-radius: 3px; font-size: 9px; font-weight: 700; }
         .badge-source-material { background: #f6ffed; color: #52c41a; border: 1px solid #b7eb8f; padding: 1px 5px; border-radius: 3px; font-size: 9px; font-weight: 700; }
         .badge-source-produce { background: #ecfdf5; color: #059669; border: 1px solid #a7f3d0; padding: 1px 5px; border-radius: 3px; font-size: 9px; font-weight: 700; }
-        .btn-trace-warning { background: #fffbe6; color: #d46b08; border: 1px solid #ffe58f; font-weight: 700; font-size: 10px; padding: 4px 8px; border-radius: 4px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; }
+        .btn-trace-warning { background: #fffbe6; color: #d46b08; border: 1px solid #ffe58f; font-weight: 700; font-size: 9.5px; padding: 3px 7px; border-radius: 3px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; }
         .btn-trace-warning:hover { background: #fff1b8; }
-        .btn-link-trace { background: transparent; border: 1px solid var(--border-color); color: var(--text-color); font-size: 9.5px; padding: 1px 6px; border-radius: 3px; cursor: pointer; }
+        .btn-link-trace { background: transparent; border: 1px solid var(--border-color); color: var(--text-main); font-size: 9.5px; padding: 1px 6px; border-radius: 3px; cursor: pointer; }
         .btn-link-trace:hover { background: var(--bg-card); color: var(--primary); border-color: var(--primary); }
 
         /* MODAL */
         .modal-overlay {
             position: fixed;
             top: 0; left: 0; right: 0; bottom: 0;
-            background: rgba(0,0,0,0.55);
+            background: rgba(0,0,0,0.48);
             backdrop-filter: blur(2px);
             display: none;
             align-items: center;
             justify-content: center;
             z-index: 1000;
         }
+        .swal2-container { z-index: 2000000 !important; }
         .modal-card {
             background: var(--bg-card);
-            border-radius: 8px;
+            border-radius: 4px;
             border: 1px solid var(--border-color);
-            width: 90%;
-            max-width: 960px;
-            max-height: 90vh;
+            width: 92%;
+            max-width: 1120px;
+            max-height: 92vh;
             display: flex;
             flex-direction: column;
             overflow: hidden;
-            box-shadow: 0 12px 32px rgba(0,0,0,0.25);
+            box-shadow: 0 8px 28px rgba(0,0,0,0.22);
         }
+        .modal-card-fullscreen {
+            width: 96vw !important;
+            max-width: 96vw !important;
+            height: 92vh !important;
+            max-height: 94vh !important;
+        }
+        .modal-card-fullscreen.is-maximized {
+            width: 99vw !important;
+            max-width: 99vw !important;
+            height: 98vh !important;
+            max-height: 98vh !important;
+        }
+
+        /* KLAS CATEGORY CARDS */
+        .klas-card-bar {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 5px;
+            padding: 8px 14px;
+            background: var(--bg-base);
+            border-bottom: 1px solid var(--border-color);
+        }
+        .klas-card {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding: 4px 10px;
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 3px;
+            cursor: pointer;
+            font-size: 10.5px;
+            font-weight: 600;
+            color: var(--text-main);
+            transition: all 0.15s ease-in-out;
+            user-select: none;
+        }
+        .klas-card:hover { border-color: var(--primary); color: var(--primary); }
+        .klas-card.active {
+            background: #1890ff !important;
+            border-color: #1890ff !important;
+            color: #ffffff !important;
+        }
+        .klas-card-icon { font-size: 11px; color: var(--primary); }
+        .klas-card.active .klas-card-icon, .klas-card.active .klas-card-icon i { color: #ffffff !important; }
+
         .modal-header {
-            padding: 12px 16px;
+            padding: 9px 14px;
             border-bottom: 1px solid var(--border-color);
             display: flex;
             align-items: center;
             justify-content: space-between;
             background: var(--bg-card);
         }
-        .modal-header h3 { margin: 0; font-size: 14px; font-weight: 700; }
-        .modal-body {
-            padding: 14px 16px;
-            overflow-y: auto;
-            flex: 1;
-        }
+        .modal-header h3 { margin: 0; font-size: 12.5px; font-weight: 700; }
+        .modal-body { padding: 10px 14px; overflow-y: auto; flex: 1; }
         .modal-footer {
-            padding: 10px 16px;
+            padding: 7px 14px;
             border-top: 1px solid var(--border-color);
             display: flex;
             align-items: center;
             justify-content: flex-end;
-            gap: 8px;
+            gap: 6px;
             background: var(--bg-card);
         }
 
-        /* FORM CONTROLS */
-        .form-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-        .form-grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
-        .form-group { margin-bottom: 10px; }
-        .form-label { display: block; font-weight: 600; font-size: 11px; color: var(--text-muted); margin-bottom: 4px; }
-        .form-control {
-            width: 100%;
-            height: 30px;
-            padding: 0 8px;
-            border: 1px solid var(--border-color);
-            border-radius: 4px;
-            background: var(--bg-card);
-            color: var(--text-main);
-            font-size: 11.5px;
-        }
-        textarea.form-control { height: auto; padding: 6px 8px; resize: vertical; }
+        /* FORM CONTROLS IN MODAL */
+        .form-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+        .form-grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+        .form-grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+        @media (max-width: 900px) { .form-grid-4, .form-grid-3 { grid-template-columns: 1fr 1fr; } }
+        .form-group { margin-bottom: 8px; }
+        .form-label { display: block; font-weight: 600; font-size: 10px; color: var(--text-muted); margin-bottom: 3px; text-transform: uppercase; }
+        .modal-body .form-control { width: 100%; height: 28px; font-size: 11px; padding: 0 8px; }
+        .modal-body textarea.form-control { height: auto; padding: 5px 8px; resize: vertical; }
 
         .dept-hint-box {
             background: rgba(24, 144, 255, 0.08);
             border: 1px solid rgba(24, 144, 255, 0.25);
-            border-radius: 4px;
-            padding: 6px 10px;
-            font-size: 11px;
+            border-radius: 3px;
+            padding: 5px 10px;
+            font-size: 10.5px;
             color: var(--primary);
-            margin-bottom: 12px;
+            margin-bottom: 10px;
             display: flex;
             align-items: center;
             gap: 6px;
         }
-
         .items-header-bar {
             display: flex;
             align-items: center;
             justify-content: space-between;
-            margin-top: 14px;
-            margin-bottom: 8px;
-            padding-bottom: 6px;
+            margin-top: 10px;
+            margin-bottom: 6px;
+            padding-bottom: 5px;
             border-bottom: 1px solid var(--border-color);
         }
         /* ROUTE & PLANT BADGES */
@@ -1643,38 +1893,43 @@ if ($action === 'print_bppb') {
 </head>
 <body data-theme="<?= htmlspecialchars($theme) ?>">
 
-    <!-- 1. HEADER / TOOLBAR -->
-    <div class="page-header">
-        <div class="header-title-wrap">
-            <div class="header-icon">
-                <i class="fa-solid fa-clipboard-list"></i>
-            </div>
-            <div class="header-text">
-                <h1>Department Request (BPPB)</h1>
-                <p>Permintaan Pengeluaran & Transfer Barang Antar Plant Framas &bull; Maintenance, Moldshop, Produksi, GA, Warehouse ➔ Target BC 2.7</p>
-            </div>
-        </div>
-        <div style="display:flex; align-items:center; gap:8px;">
-            <span class="status-badge status-approved notranslate" translate="no">
+<div class="ant-card">
+    <!-- 1. HEADER & ENTERPRISE TOOLBAR (Mirip ?tab=inv_material) -->
+    <div class="ant-card-head">
+        <div class="ant-card-title">
+            <i class="fa-solid fa-people-carry-box" style="color:var(--primary); font-size:14px;"></i>
+            <span data-i18n="dr_title">Department Request (BPPB) — Request Transfer Plant</span>
+            <span class="ant-badge" style="background:rgba(24,144,255,0.1); color:var(--primary); border:1px solid rgba(24,144,255,0.28); font-size:9px; font-weight:700;">
                 <i class="fa-solid fa-industry"></i> <?= htmlspecialchars($sessionCmpId) ?>
             </span>
-            <button type="button" class="btn-action btn-primary" onclick="openCreateModal()">
-                <i class="fa-solid fa-plus"></i> <span>+ Buat BPPB Baru</span>
+            <span class="ant-badge" style="background:#f6ffed; color:#389e0d; border:1px solid #b7eb8f; font-size:9px;">
+                Target BC 2.7 (TPB)
+            </span>
+        </div>
+        <div class="ant-toolbar">
+            <span id="lblReqCountBadge" class="ant-badge" style="background:#e6f7ff; color:#096dd9; border:1px solid #91d5ff; padding:2px 8px; font-weight:600; font-size:9.5px;">
+                <i class="fa-solid fa-list-ol"></i> <span id="lblReqCountDisplay">0 BPPB</span>
+            </span>
+            <button type="button" class="ant-btn ant-btn-primary" onclick="openCreateModal()">
+                <i class="fa-solid fa-plus"></i> <span>Buat Request Transfer</span>
             </button>
-            <button type="button" class="btn-action btn-default" onclick="loadList()">
-                <i class="fa-solid fa-rotate"></i> <span>Refresh</span>
+            <button type="button" class="ant-btn ant-btn-success" onclick="exportReqExcel()">
+                <i class="fa-solid fa-file-excel"></i> <span>Ekspor (.xlsx)</span>
+            </button>
+            <button type="button" class="ant-btn" onclick="loadList()">
+                <i class="fa-solid fa-rotate"></i> <span data-i18n="btn_refresh">Refresh</span>
             </button>
         </div>
     </div>
 
-    <!-- 2. KPI STRIP -->
-    <div class="kpi-strip">
+    <!-- 2. KPI STATUS STRIP -->
+    <div class="kpi-container">
         <div class="kpi-chip active" id="chipTotal" onclick="filterByStatus('ALL')">
-            <span class="kpi-label">Total Permintaan:</span>
+            <span class="kpi-label">Total BPPB:</span>
             <span class="kpi-val" id="kpiTotal">0</span>
         </div>
         <div class="kpi-chip" id="chipPending" onclick="filterByStatus('PENDING')">
-            <span class="kpi-label">Menunggu Persetujuan:</span>
+            <span class="kpi-label">Menunggu Approval:</span>
             <span class="kpi-val pending" id="kpiPending">0</span>
         </div>
         <div class="kpi-chip" id="chipApproved" onclick="filterByStatus('APPROVED')">
@@ -1699,80 +1954,123 @@ if ($action === 'print_bppb') {
         </div>
     </div>
 
-    <!-- 3. FILTER BAR -->
-    <div class="filter-bar">
-        <div class="search-box">
-            <input type="text" id="searchInput" placeholder="Cari No. BPPB, AJU BC 2.7, Dept, WO, PIC, Catatan..." onkeydown="if(event.key==='Enter') loadList()">
-            <i class="fa-solid fa-magnifying-glass"></i>
+    <!-- 2b. QUICK DEPARTMENT FILTER BAR (Mirip ?tab=inv_material) -->
+    <div class="kpi-dept-bar" id="kpiDeptBar">
+        <span class="kpi-dept-label"><i class="fa-solid fa-sitemap"></i> Dept Pemohon:</span>
+        <span class="dept-pill active" data-dept="ALL" onclick="selectDeptPill('ALL')">Semua <span id="deptCnt_ALL">(0)</span></span>
+        <span class="dept-pill" data-dept="Maintenance" onclick="selectDeptPill('Maintenance')"><i class="fa-solid fa-wrench" style="color:#d46b08;"></i> Maintenance <span id="deptCnt_Maintenance">(0)</span></span>
+        <span class="dept-pill" data-dept="Moldshop" onclick="selectDeptPill('Moldshop')"><i class="fa-solid fa-cubes-stacked" style="color:#096dd9;"></i> Moldshop <span id="deptCnt_Moldshop">(0)</span></span>
+        <span class="dept-pill" data-dept="Production" onclick="selectDeptPill('Production')"><i class="fa-solid fa-industry" style="color:#389e0d;"></i> Production <span id="deptCnt_Production">(0)</span></span>
+        <span class="dept-pill" data-dept="GA/Secretary" onclick="selectDeptPill('GA/Secretary')"><i class="fa-solid fa-building-user" style="color:#722ed1;"></i> GA/Sec <span id="deptCnt_GA_Secretary">(0)</span></span>
+        <span class="dept-pill" data-dept="IT" onclick="selectDeptPill('IT')"><i class="fa-solid fa-laptop-code" style="color:#08979c;"></i> IT <span id="deptCnt_IT">(0)</span></span>
+        <span class="dept-pill" data-dept="HRD" onclick="selectDeptPill('HRD')"><i class="fa-solid fa-users" style="color:#c41d7f;"></i> HRD <span id="deptCnt_HRD">(0)</span></span>
+        <span class="dept-pill" data-dept="Lean" onclick="selectDeptPill('Lean')"><i class="fa-solid fa-chart-line" style="color:#2f54eb;"></i> Lean <span id="deptCnt_Lean">(0)</span></span>
+        <span class="dept-pill" data-dept="QA/QC/HSE" onclick="selectDeptPill('QA/QC/HSE')"><i class="fa-solid fa-shield-halved" style="color:#cf1322;"></i> QA/QC/HSE <span id="deptCnt_QA_QC_HSE">(0)</span></span>
+        <span class="dept-pill" data-dept="LAB" onclick="selectDeptPill('LAB')"><i class="fa-solid fa-flask" style="color:#531dab;"></i> LAB <span id="deptCnt_LAB">(0)</span></span>
+        <span class="dept-pill" data-dept="Dev" onclick="selectDeptPill('Dev')"><i class="fa-solid fa-compass-drafting" style="color:#1d39c4;"></i> Dev <span id="deptCnt_Dev">(0)</span></span>
+        <span class="dept-pill" data-dept="Automation" onclick="selectDeptPill('Automation')"><i class="fa-solid fa-robot" style="color:#0958d9;"></i> Automation <span id="deptCnt_Automation">(0)</span></span>
+        <span class="dept-pill" data-dept="Warehouse" onclick="selectDeptPill('Warehouse')"><i class="fa-solid fa-warehouse" style="color:#874d00;"></i> Warehouse <span id="deptCnt_Warehouse">(0)</span></span>
+    </div>
+
+    <!-- 3. FILTER PANEL (Mirip ?tab=inv_material) -->
+    <div class="filter-panel">
+        <div style="display:flex; align-items:center; gap:4px;">
+            <label for="searchInput">Cari:</label>
+            <input type="text" id="searchInput" class="form-control" style="width:180px;" placeholder="No. BPPB, AJU, Dept, WO, PIC..." onkeydown="if(event.key==='Enter') loadList()">
         </div>
-        <div>
+        <div style="display:flex; align-items:center; gap:4px;">
+            <label for="filterPlantAsal">Asal:</label>
             <select id="filterPlantAsal" class="form-select-sm" onchange="loadList()">
-                <option value="ALL">Semua Plant Asal (Pengirim)</option>
-                <option value="FRM-1">Asal: framas 1</option>
-                <option value="FRM-2">Asal: framas 2</option>
-                <option value="FRM-3">Asal: framas 3</option>
-                <option value="PDPLB">Asal: PDPLB</option>
+                <option value="ALL">Semua Plant Asal</option>
+                <option value="FRM-1">framas 1 (FRM-1)</option>
+                <option value="FRM-2">framas 2 (FRM-2)</option>
+                <option value="FRM-3">framas 3 (FRM-3)</option>
+                <option value="PDPLB">PDPLB</option>
             </select>
         </div>
-        <div>
+        <div style="display:flex; align-items:center; gap:4px;">
+            <label for="filterPlantTujuan">Tujuan:</label>
             <select id="filterPlantTujuan" class="form-select-sm" onchange="loadList()">
-                <option value="ALL">Semua Plant Tujuan (Penerima)</option>
-                <option value="FRM-1">Tujuan: framas 1</option>
-                <option value="FRM-2">Tujuan: framas 2</option>
-                <option value="FRM-3">Tujuan: framas 3</option>
-                <option value="PDPLB">Tujuan: PDPLB</option>
+                <option value="ALL">Semua Plant Tujuan</option>
+                <option value="FRM-1">framas 1 (FRM-1)</option>
+                <option value="FRM-2">framas 2 (FRM-2)</option>
+                <option value="FRM-3">framas 3 (FRM-3)</option>
+                <option value="PDPLB">PDPLB</option>
             </select>
         </div>
-        <div>
-            <select id="filterH2h" class="form-select-sm" onchange="loadList()">
-                <option value="ALL">Semua Status H2H</option>
-                <option value="1">Sudah Transfer BC 2.7 (H2H)</option>
-                <option value="0">Belum Transfer H2H</option>
-            </select>
-        </div>
-        <div>
-            <select id="filterDept" class="form-select-sm" onchange="loadList()">
+        <div style="display:flex; align-items:center; gap:4px;">
+            <label for="filterDept">Dept:</label>
+            <select id="filterDept" class="form-select-sm" onchange="syncDeptPillFromSelect()">
                 <option value="ALL">Semua Dept Pemohon</option>
-                <option value="Maintenance">Maintenance (Mesin / Part / Tooling)</option>
-                <option value="Moldshop">Moldshop (Mold / Part Mold)</option>
-                <option value="Produksi">Produksi (Raw Material / WIP)</option>
+                <option value="Maintenance">Maintenance (FI86)</option>
+                <option value="Moldshop">Moldshop (FI85)</option>
+                <option value="Production">Production (FI87)</option>
+                <option value="GA/Secretary">GA / Secretary (FI88)</option>
+                <option value="IT">IT (FI89)</option>
+                <option value="HRD">HRD (FI90)</option>
+                <option value="Lean">Lean (FI91)</option>
+                <option value="QA/QC/HSE">QA/QC/HSE (FI92)</option>
+                <option value="LAB">LAB (FI93)</option>
+                <option value="Dev">Dev (FI94)</option>
+                <option value="Automation">Automation (FI96)</option>
                 <option value="Warehouse">Warehouse / Gudang</option>
-                <option value="Cutting">Cutting</option>
-                <option value="Assembling">Assembling</option>
-                <option value="Sewing">Sewing</option>
-                <option value="QC">Quality Control (QC)</option>
-                <option value="GA">General Affair (GA)</option>
             </select>
         </div>
-        <div>
+        <div style="display:flex; align-items:center; gap:4px;">
+            <label for="filterStatus">Status:</label>
             <select id="filterStatus" class="form-select-sm" onchange="loadList()">
                 <option value="ALL">Semua Status</option>
-                <option value="PENDING">Menunggu Persetujuan</option>
+                <option value="PENDING">Menunggu Approval</option>
                 <option value="APPROVED">Disetujui</option>
                 <option value="COMPLETED">Selesai</option>
                 <option value="DRAFT">Draft</option>
                 <option value="REJECTED">Ditolak</option>
             </select>
         </div>
+        <div style="display:flex; align-items:center; gap:4px;">
+            <label for="filterH2h">H2H:</label>
+            <select id="filterH2h" class="form-select-sm" onchange="loadList()">
+                <option value="ALL">Semua H2H</option>
+                <option value="1">Sudah BC 2.7</option>
+                <option value="0">Belum Transfer</option>
+            </select>
+        </div>
+        <div style="display:flex; align-items:center; gap:4px;">
+            <label for="filterLimit">Baris:</label>
+            <select id="filterLimit" class="form-select-sm" onchange="loadList()" style="width:74px;">
+                <option value="250" selected>250</option>
+                <option value="500">500</option>
+                <option value="1000">1.000</option>
+                <option value="2000">Semua</option>
+            </select>
+        </div>
+        <div style="display:flex; align-items:center; gap:4px; margin-left:auto;">
+            <button type="button" class="ant-btn ant-btn-primary" onclick="loadList()">
+                <i class="fa-solid fa-magnifying-glass"></i> Filter
+            </button>
+            <button type="button" class="ant-btn" onclick="resetFilters()" title="Reset semua filter">
+                <i class="fa-solid fa-filter-circle-xmark"></i> Reset
+            </button>
+        </div>
     </div>
 
-    <!-- 4. TABLE WRAP -->
-    <div class="card-table-wrap">
-        <table class="custom-table" id="reqTable">
+    <!-- 4. TABLE ENTERPRISE (Mirip ?tab=inv_material) -->
+    <div class="table-responsive">
+        <table class="ant-table" id="reqTable">
             <thead>
                 <tr>
-                    <th style="width: 28px; text-align:center;">#</th>
-                    <th style="width: 145px;">No. Request / BPPB</th>
-                    <th style="width: 80px;">Tanggal</th>
-                    <th style="width: 165px;">Rute Antar Plant</th>
-                    <th style="width: 130px;">Dept Pemohon ➔ Tujuan</th>
-                    <th style="width: 100px;">Kategori</th>
-                    <th style="width: 95px;">No. WO / Mesin</th>
-                    <th style="width: 50px; text-align:center;">Items</th>
-                    <th style="width: 75px; text-align:right;">Total Qty</th>
-                    <th style="width: 125px; text-align:center;">Status & H2H</th>
+                    <th style="width:32px; text-align:center;">#</th>
+                    <th style="width:185px;">No. BPPB / Transfer</th>
+                    <th style="width:86px;">Tanggal</th>
+                    <th style="width:155px;">Rute Antar Plant</th>
+                    <th style="width:160px;">Departemen (Pemohon ➔ Tujuan)</th>
+                    <th style="width:105px;">Kategori Barang</th>
+                    <th style="width:110px;">No. WO / Mesin</th>
+                    <th style="width:52px; text-align:center;">Items</th>
+                    <th style="width:76px; text-align:right;">Total Qty</th>
+                    <th style="width:130px; text-align:center;">Status & H2H</th>
                     <th>Catatan & Audit</th>
-                    <th style="width: 165px; text-align:center;">Aksi</th>
+                    <th style="width:158px; text-align:center;">Aksi</th>
                 </tr>
             </thead>
             <tbody id="reqTbody">
@@ -1780,63 +2078,92 @@ if ($action === 'print_bppb') {
             </tbody>
         </table>
     </div>
+</div>
 
     <!-- 5. MODAL FORM: CREATE / EDIT DEPARTMENT REQUEST -->
     <div class="modal-overlay" id="modalReqForm">
-        <div class="modal-card">
+        <div class="modal-card" style="width: 96vw; max-width: 1240px; height: 92vh;">
             <div class="modal-header">
-                <h3 id="formTitle"><i class="fa-solid fa-file-pen" style="color:var(--primary); margin-right:6px;"></i> Form Permintaan & Pengeluaran Barang Antar Plant (BPPB)</h3>
-                <button type="button" class="btn-action btn-default" style="border:none; font-size:14px;" onclick="closeModal('modalReqForm')">✕</button>
+                <h3 id="formTitle"><i class="fa-solid fa-file-pen" style="color:var(--primary); margin-right:6px;"></i> Form Request Transfer Plant & Pengeluaran Barang (BPPB)</h3>
+                <button type="button" class="ant-btn" style="border:none; font-size:13px;" onclick="closeModal('modalReqForm')">✕</button>
             </div>
             <div class="modal-body">
                 <input type="hidden" id="fId" value="">
                 <input type="hidden" id="fCmpId" value="<?= htmlspecialchars($sessionCmpId) ?>">
 
-                <div class="form-grid-3">
+                <!-- Row 1: Rute Plant + Opsi Departemen -->
+                <div class="form-grid-4">
                     <div class="form-group">
-                        <label class="form-label">Plant Pengirim (Asal) <span style="color:red;">*</span> <i class="fa-solid fa-lock" style="font-size:11px; color:var(--text-muted); margin-left:4px;" title="Terkunci sesuai plant aktif"></i></label>
-                        <select id="fPlantAsal" class="form-control" disabled style="background-color: var(--bg-hover, #f1f5f9); cursor: not-allowed; font-weight:600; opacity:0.95;">
-                            <option value="FRM-1">framas 1</option>
-                            <option value="FRM-2">framas 2</option>
-                            <option value="FRM-3">framas 3</option>
-                            <option value="PDPLB">PDPLB</option>
+                        <label class="form-label">Plant Pengirim (Asal) <span style="color:red;">*</span> <?= !$isFramasMultiPlant ? '<i class="fa-solid fa-lock" style="font-size:10px; color:var(--text-muted); margin-left:3px;" title="Terkunci sesuai plant aktif"></i>' : '' ?></label>
+                        <select id="fPlantAsal" class="form-control" onchange="onPlantAsalChange()" <?= !$isFramasMultiPlant ? 'disabled style="background-color: var(--bg-base); cursor: not-allowed; font-weight:600; opacity:0.95;"' : 'style="font-weight:600;"' ?>>
+                            <option value="FRM-1" <?= ($sessionCmpId === 'FRM-1') ? 'selected' : '' ?>>framas 1 (FRM-1)</option>
+                            <option value="FRM-2" <?= ($sessionCmpId === 'FRM-2') ? 'selected' : '' ?>>framas 2 (FRM-2)</option>
+                            <option value="FRM-3" <?= ($sessionCmpId === 'FRM-3') ? 'selected' : '' ?>>framas 3 (FRM-3)</option>
+                            <option value="PDPLB" <?= ($sessionCmpId === 'PDPLB') ? 'selected' : '' ?>>PDPLB</option>
                         </select>
                     </div>
                     <div class="form-group">
                         <label class="form-label">Plant Penerima (Tujuan) <span style="color:red;">*</span></label>
-                        <select id="fPlantTujuan" class="form-control" onchange="updateRoutePreview()">
-                            <option value="FRM-1">framas 1</option>
-                            <option value="FRM-2">framas 2</option>
-                            <option value="FRM-3">framas 3</option>
+                        <select id="fPlantTujuan" class="form-control" onchange="updateRoutePreview()" style="font-weight:600;">
+                            <option value="FRM-1">framas 1 (FRM-1)</option>
+                            <option value="FRM-2" selected>framas 2 (FRM-2)</option>
+                            <option value="FRM-3">framas 3 (FRM-3)</option>
                             <option value="PDPLB">PDPLB</option>
                         </select>
                     </div>
                     <div class="form-group">
-                        <label class="form-label">No. Request / BPPB (Auto / Manual)</label>
-                        <input type="text" id="fReqNo" class="form-control" placeholder="Otomatis digenerate sistem...">
+                        <label class="form-label">Departemen Pemohon <span style="color:red;">*</span></label>
+                        <select id="fDeptPemohon" class="form-control" onchange="onDeptFormChange(this.value)" style="font-weight:600;">
+                            <option value="Maintenance">Maintenance (FI86)</option>
+                            <option value="Moldshop">Moldshop (FI85)</option>
+                            <option value="Production">Production / Produksi (FI87)</option>
+                            <option value="GA/Secretary">GA / Secretary (FI88)</option>
+                            <option value="IT">IT (FI89)</option>
+                            <option value="HRD">HRD (FI90)</option>
+                            <option value="Lean">Lean (FI91)</option>
+                            <option value="QA/QC/HSE">QA / QC / HSE (FI92)</option>
+                            <option value="LAB">LAB (FI93)</option>
+                            <option value="Dev">Dev (FI94)</option>
+                            <option value="Automation">Automation (FI96)</option>
+                            <option value="Warehouse">Warehouse / Gudang</option>
+                        </select>
                     </div>
-                </div>
-
-                <div class="route-banner" id="routeBanner">
-                    <div class="route-badge-box">
-                        <span class="route-plant-badge origin" id="badgeOriginPlant"><i class="fa-solid fa-industry"></i> Asal: <strong>framas 1</strong></span>
-                        <i class="fa-solid fa-arrow-right-long route-arrow"></i>
-                        <span class="route-plant-badge destination" id="badgeDestPlant"><i class="fa-solid fa-location-dot"></i> Tujuan: <strong>framas 2</strong></span>
-                    </div>
-                    <div class="route-meta">
-                        <strong>Perpindahan Barang Antar Fasilitas Framas Indonesia</strong>
-                        <span style="color:var(--text-muted); font-size:11px;"> • Target Dokumen Pabean: <strong>BC 2.7 (TPB Antar Kawasan Berikat / PLB)</strong></span>
-                    </div>
-                </div>
-
-                <!-- Hidden inputs for department compatibility -->
-                <input type="hidden" id="fDeptPemohon" value="General">
-                <input type="hidden" id="fDeptTujuan" value="GUDANG">
-
-                <div class="form-grid-3">
                     <div class="form-group">
-                        <label class="form-label">Tanggal Permintaan</label>
-                        <input type="date" id="fReqDate" class="form-control" value="<?= date('Y-m-d') ?>">
+                        <label class="form-label">Departemen Penerima / Tujuan</label>
+                        <select id="fDeptTujuan" class="form-control" style="font-weight:600;">
+                            <option value="Warehouse">Warehouse / Gudang</option>
+                            <option value="Maintenance">Maintenance (FI86)</option>
+                            <option value="Moldshop">Moldshop (FI85)</option>
+                            <option value="Production">Production / Produksi (FI87)</option>
+                            <option value="GA/Secretary">GA / Secretary (FI88)</option>
+                            <option value="IT">IT (FI89)</option>
+                            <option value="HRD">HRD (FI90)</option>
+                            <option value="Lean">Lean (FI91)</option>
+                            <option value="QA/QC/HSE">QA / QC / HSE (FI92)</option>
+                            <option value="LAB">LAB (FI93)</option>
+                            <option value="Dev">Dev (FI94)</option>
+                            <option value="Automation">Automation (FI96)</option>
+                        </select>
+                    </div>
+                </div>
+
+                <!-- Row 2: Nomor Transaksi Auto + Tanggal + PIC -->
+                <div class="form-grid-4">
+                    <div class="form-group">
+                        <label class="form-label" style="display:flex; align-items:center; justify-content:space-between;">
+                            <span>No. Transaksi Transfer <span style="color:red;">*</span></span>
+                            <span id="reqNoModeBadge" style="font-size:9px; color:#096dd9; font-weight:700; text-transform:none;">Format: DEPT-YYYY-MM-DD-SEQ</span>
+                        </label>
+                        <div style="display:flex; align-items:center; gap:4px;">
+                            <input type="text" id="fReqNo" class="form-control" style="font-family:monospace; font-weight:700; color:#096dd9;" placeholder="MAINTENANCE-<?= date('Y-m-d') ?>-001" oninput="markReqNoManual()">
+                            <button type="button" class="ant-btn" onclick="forceAutoReqNo()" title="Generate ulang nomor otomatis berdasarkan Departemen & Tanggal" style="height:28px; padding:0 8px; flex-shrink:0;">
+                                <i class="fa-solid fa-wand-magic-sparkles" style="color:var(--primary);"></i> Auto
+                            </button>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">Tanggal Transaksi / Request <span style="color:red;">*</span></label>
+                        <input type="date" id="fReqDate" class="form-control" value="<?= date('Y-m-d') ?>" onchange="refreshAutoReqNoIfAuto()">
                     </div>
                     <div class="form-group">
                         <label class="form-label">Target Tanggal Dibutuhkan</label>
@@ -1848,6 +2175,21 @@ if ($action === 'print_bppb') {
                     </div>
                 </div>
 
+                <div class="route-banner" id="routeBanner">
+                    <div class="route-badge-box">
+                        <span class="route-plant-badge origin" id="badgeOriginPlant"><i class="fa-solid fa-industry"></i> Asal: <strong>framas 1</strong></span>
+                        <i class="fa-solid fa-arrow-right-long route-arrow"></i>
+                        <span class="route-plant-badge destination" id="badgeDestPlant"><i class="fa-solid fa-location-dot"></i> Tujuan: <strong>framas 2</strong></span>
+                        <span class="ant-badge" id="badgeRouteDept" style="background:#f9f0ff; color:#531dab; border:1px solid #d3adf7; font-size:10px; padding:2px 8px;">
+                            <i class="fa-solid fa-building-user"></i> Maintenance ➔ Warehouse
+                        </span>
+                    </div>
+                    <div class="route-meta">
+                        <strong>Perpindahan Barang Antar Plant Framas Indonesia</strong>
+                        <span style="color:var(--text-muted); font-size:10.5px;"> • Target Dokumen Pabean: <strong>BC 2.7 (TPB Antar Kawasan Berikat / PLB)</strong></span>
+                    </div>
+                </div>
+
                 <div class="form-grid-2">
                     <div class="form-group">
                         <label class="form-label">No. WO / Mesin Ref / Alasan Pengeluaran</label>
@@ -1855,29 +2197,29 @@ if ($action === 'print_bppb') {
                     </div>
                     <div class="form-group">
                         <label class="form-label">Catatan / Keterangan Keperluan</label>
-                        <input type="text" id="fNote" class="form-control" placeholder="Tuliskan keterangan detail keperluan barang...">
+                        <input type="text" id="fNote" class="form-control" placeholder="Tuliskan keterangan detail keperluan transfer antar plant...">
                     </div>
                 </div>
 
                 <!-- ITEMS SECTION -->
                 <div class="items-header-bar">
-                    <div style="font-weight: 700; font-size: 12px; display:flex; align-items:center; gap:6px;">
-                        <span>📦 Daftar Barang yang Diminta</span>
+                    <div style="font-weight: 700; font-size: 11.5px; display:flex; align-items:center; gap:6px;">
+                        <span>📦 Daftar Barang yang Akan Ditransfer</span>
                         <span id="itemCountBadge" class="status-badge status-approved">0 Item</span>
                     </div>
                     <div style="display:flex; gap:6px;">
-                        <button type="button" class="btn-action btn-primary" onclick="openItemPickerModal()" style="font-weight:700;">
-                            <i class="fa-solid fa-magnifying-glass-plus"></i> <span>+ Pilih Barang (bc_1ab2 / bc_material)</span>
+                        <button type="button" class="ant-btn ant-btn-primary" onclick="openItemPickerModal()" style="font-weight:700;">
+                            <i class="fa-solid fa-magnifying-glass-plus"></i> <span>+ Pilih Barang dari Master / IT Inventory</span>
                         </button>
                     </div>
                 </div>
 
-                <div style="margin-bottom: 8px; font-size: 11px; color: var(--text-muted); background: rgba(0,0,0,0.02); border: 1px dashed var(--border-color); padding: 6px 10px; border-radius: 4px; display:flex; align-items:center; gap:8px;">
+                <div style="margin-bottom: 8px; font-size: 10.5px; color: var(--text-muted); background: rgba(0,0,0,0.02); border: 1px dashed var(--border-color); padding: 6px 10px; border-radius: 3px; display:flex; align-items:center; gap:8px;">
                     <i class="fa-solid fa-circle-info" style="color:var(--primary); font-size:13px;"></i> 
-                    <span>Semua barang <strong>wajib bersumber dari IT Inventory (bc_1ab2) atau Master Material (bc_material)</strong>. Dokumen pabean asal (Nomor AJU, Nomor & Tanggal Daftar, Seri Barang) terekam otomatis untuk pembuatan BC 2.7. Barang hasil produksi internal (Finish Goods, Mold, Regrind) wajib menentukan asal bahan bakunya via tombol <strong>Trace Bahan Baku</strong>.</span>
+                    <span>Barang diambil dari <strong>Master Material / IT Inventory</strong> (termasuk pilih langsung lewat klik kanan dari <strong>Master Barang</strong>). Dokumen pabean asal (Eks BC) terisi otomatis jika histori BC tersedia. Barang tanpa histori BC tetap dapat disimpan sebagai <strong>Draft / Permintaan</strong> dan dilengkapi sebelum pembuatan <strong>BC 2.7 (H2H)</strong>.</span>
                 </div>
 
-                <table class="custom-table" style="border: 1px solid var(--border-color); border-radius: 4px;">
+                <table class="custom-table" style="border: 1px solid var(--border-color); border-radius: 3px;">
                     <thead>
                         <tr>
                             <th style="width:25px; text-align:center;">#</th>
@@ -1897,67 +2239,103 @@ if ($action === 'print_bppb') {
                 </table>
             </div>
             <div class="modal-footer">
-                <button type="button" class="btn-action btn-default" onclick="closeModal('modalReqForm')">Batal</button>
-                <button type="button" class="btn-action btn-default" onclick="submitRequest('DRAFT')">
+                <button type="button" class="ant-btn" onclick="closeModal('modalReqForm')">Batal</button>
+                <button type="button" class="ant-btn" onclick="submitRequest('DRAFT')">
                     <i class="fa-solid fa-floppy-disk"></i> <span>Simpan Draft</span>
                 </button>
-                <button type="button" class="btn-action btn-primary" onclick="submitRequest('PENDING')">
+                <button type="button" class="ant-btn ant-btn-primary" onclick="submitRequest('PENDING')">
                     <i class="fa-solid fa-paper-plane"></i> <span>Kirim Permintaan (Submit)</span>
                 </button>
             </div>
         </div>
     </div>
 
-    <!-- 6. MODAL ITEM PICKER (PENCARIAN CERDAS DARI PABEAN bc_1ab2 & MASTER MATERIAL bc_material) -->
+    <!-- 6. MODAL ITEM PICKER (PENCARIAN CERDAS DARI PABEAN & MASTER MATERIAL) -->
     <div class="modal-overlay" id="modalItemPicker" style="z-index: 1100;">
-        <div class="modal-card" style="max-width: 960px; height: 82vh;">
+        <div class="modal-card modal-card-fullscreen" id="modalItemPickerCard">
             <div class="modal-header">
-                <h3><i class="fa-solid fa-boxes-stacked" style="color:var(--primary); margin-right:6px;"></i> Pilih Barang dari IT Inventory (bc_1ab2) / Master Material</h3>
-                <button type="button" class="btn-action btn-default" style="border:none;" onclick="closeModal('modalItemPicker')">✕</button>
+                <h3><i class="fa-solid fa-boxes-stacked" style="color:var(--primary); margin-right:6px;"></i> Pilih Barang dari IT Inventory / Master Material</h3>
+                <div style="display:flex; align-items:center; gap:6px;">
+                    <button type="button" class="btn-action btn-default" style="border:none; padding:4px 8px;" title="Perbesar / Perkecil Ukuran Jendela" onclick="togglePickerFullscreen()">
+                        <i class="fa-solid fa-up-right-and-down-left-from-center" id="iconFullscreen"></i>
+                    </button>
+                    <button type="button" class="btn-action btn-default" style="border:none; font-size:14px;" onclick="closeModal('modalItemPicker')">✕</button>
+                </div>
             </div>
             <div style="padding: 10px 16px; border-bottom: 1px solid var(--border-color); background: var(--bg-card); display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-                <div class="search-box" style="flex:2;">
+                <div class="search-box" style="flex:2; min-width:240px;">
                     <input type="text" id="pickerSearch" placeholder="Ketik Kode Barang, Uraian, Part No, Supplier..." oninput="debouncePickerSearch()">
                     <i class="fa-solid fa-magnifying-glass"></i>
                 </div>
                 <div>
                     <select id="pickerSource" class="form-select-sm" onchange="runPickerSearch()">
-                        <option value="bc_1ab2">Dokumen Pabean Masuk / IT Inventory (bc_1ab2)</option>
-                        <option value="bc_material">Master Material Framas (bc_material)</option>
+                        <option value="bc_1ab2">Dokumen Pabean Masuk / IT Inventory</option>
+                        <option value="bc_material">Master Material Framas</option>
                         <option value="all">Semua Sumber Data</option>
                     </select>
                 </div>
-                <div>
-                    <select id="pickerKlas" class="form-select-sm" onchange="runPickerSearch()">
-                        <option value="ALL">Semua Kategori (KLAS)</option>
-                        <option value="Machine">Mesin (Machine)</option>
-                        <option value="Part Machine">Part Mesin (Sparepart)</option>
-                        <option value="Tools">Tools / Tooling</option>
-                        <option value="Mold">Mold</option>
-                        <option value="Raw Materials">Raw Materials (Bahan Baku)</option>
-                        <option value="Finished Goods">Finished Goods (Barang Jadi)</option>
-                        <option value="Work In Progress">Work In Progress (WIP)</option>
-                        <option value="Consumables">Consumables</option>
-                        <option value="Factory Equipment">Factory Equipment</option>
-                        <option value="Wastes">Wastes / Scrap</option>
-                    </select>
+                <input type="hidden" id="pickerKlas" value="ALL">
+            </div>
+
+            <!-- KLAS CATEGORY CARDS STRIP -->
+            <div class="klas-card-bar" id="klasCardGrid">
+                <div class="klas-card active" data-klas="ALL" onclick="selectKlasCard('ALL', this)">
+                    <span class="klas-card-icon"><i class="fa-solid fa-layer-group"></i></span>
+                    <span>Semua Kategori</span>
+                </div>
+                <div class="klas-card" data-klas="Raw Materials" onclick="selectKlasCard('Raw Materials', this)">
+                    <span class="klas-card-icon"><i class="fa-solid fa-cubes-stacked"></i></span>
+                    <span>Raw Materials (Bahan Baku)</span>
+                </div>
+                <div class="klas-card" data-klas="Sparepart" onclick="selectKlasCard('Sparepart', this)">
+                    <span class="klas-card-icon"><i class="fa-solid fa-gears"></i></span>
+                    <span>Sparepart (Suku Cadang)</span>
+                </div>
+                <div class="klas-card" data-klas="Mold" onclick="selectKlasCard('Mold', this)">
+                    <span class="klas-card-icon"><i class="fa-solid fa-shapes"></i></span>
+                    <span>Mold (Cetakan)</span>
+                </div>
+                <div class="klas-card" data-klas="Tools" onclick="selectKlasCard('Tools', this)">
+                    <span class="klas-card-icon"><i class="fa-solid fa-wrench"></i></span>
+                    <span>Tools / Tooling</span>
+                </div>
+                <div class="klas-card" data-klas="Machine" onclick="selectKlasCard('Machine', this)">
+                    <span class="klas-card-icon"><i class="fa-solid fa-industry"></i></span>
+                    <span>Mesin (Machine)</span>
+                </div>
+                <div class="klas-card" data-klas="Finished Goods" onclick="selectKlasCard('Finished Goods', this)">
+                    <span class="klas-card-icon"><i class="fa-solid fa-box-open"></i></span>
+                    <span>Finished Goods (Barang Jadi)</span>
+                </div>
+                <div class="klas-card" data-klas="Work In Progress" onclick="selectKlasCard('Work In Progress', this)">
+                    <span class="klas-card-icon"><i class="fa-solid fa-arrows-spin"></i></span>
+                    <span>Work In Progress (WIP)</span>
+                </div>
+                <div class="klas-card" data-klas="Factory Equipment" onclick="selectKlasCard('Factory Equipment', this)">
+                    <span class="klas-card-icon"><i class="fa-solid fa-toolbox"></i></span>
+                    <span>Factory Equipment</span>
+                </div>
+                <div class="klas-card" data-klas="Wastes" onclick="selectKlasCard('Wastes', this)">
+                    <span class="klas-card-icon"><i class="fa-solid fa-recycle"></i></span>
+                    <span>Wastes / Scrap</span>
                 </div>
             </div>
-            <div class="modal-body" style="padding: 0;">
+
+            <div class="modal-body" style="padding: 0; overflow-y: auto;">
                 <table class="custom-table" id="pickerTable">
                     <thead>
                         <tr>
-                            <th style="width: 75px;">Sumber</th>
-                            <th style="width: 140px;">Kode Barang</th>
+                            <th style="width: 85px;">Sumber</th>
+                            <th style="width: 150px;">Kode Barang</th>
                             <th>Uraian Barang</th>
-                            <th style="width: 95px;">Kategori</th>
-                            <th style="width: 50px; text-align:center;">Sat</th>
-                            <th style="width: 210px;">Dokumen Pabean Masuk (Eks BC)</th>
-                            <th style="width: 75px; text-align:center;">Aksi</th>
+                            <th style="width: 120px;">Kategori</th>
+                            <th style="width: 60px; text-align:center;">Sat</th>
+                            <th style="width: 250px;">Dokumen Pabean Masuk (Eks BC)</th>
+                            <th style="width: 85px; text-align:center;">Aksi</th>
                         </tr>
                     </thead>
                     <tbody id="pickerTbody">
-                        <tr><td colspan="7" style="text-align:center; padding:30px; color:var(--text-muted);">Ketik kata kunci untuk mencari barang...</td></tr>
+                        <tr><td colspan="7" style="text-align:center; padding:30px; color:var(--text-muted);">Ketik kata kunci atau klik salah satu kartu kategori untuk mencari barang...</td></tr>
                     </tbody>
                 </table>
             </div>
@@ -1979,7 +2357,7 @@ if ($action === 'print_bppb') {
                     Barang yang Dikeluarkan: <span id="traceItemInfo" style="color:#047857;">-</span>
                 </div>
                 <div style="font-size:11px; color:#15803d; margin-top:2px;">
-                    Barang hasil produksi (Finish Goods / Mold buatan sendiri / Raw Material regrind) <strong>wajib menautkan Dokumen Pabean Asal (Eks BC)</strong> dari IT Inventory (bc_1ab2) agar sheet Bahan Baku BC 2.7 terisi otomatis dan valid.
+                    Barang hasil produksi (Finish Goods / Mold buatan sendiri / Raw Material regrind) <strong>wajib menautkan Dokumen Pabean Asal (Eks BC)</strong> dari IT Inventory agar sheet Bahan Baku BC 2.7 terisi otomatis dan valid.
                 </div>
             </div>
             <div style="padding: 10px 16px; border-bottom: 1px solid var(--border-color); background: var(--bg-card); display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
@@ -1990,7 +2368,7 @@ if ($action === 'print_bppb') {
                 <div>
                     <select id="traceKlas" class="form-select-sm" onchange="runTraceSearch()">
                         <option value="Raw Materials">Raw Materials (Bahan Baku)</option>
-                        <option value="Part Machine">Part Machine (Sparepart)</option>
+                        <option value="Sparepart">Sparepart (Suku Cadang)</option>
                         <option value="Tools">Tools / Tooling</option>
                         <option value="ALL">Semua Kategori IT Inventory</option>
                     </select>
@@ -2026,11 +2404,117 @@ if ($action === 'print_bppb') {
         let reqDataList = [];
         let searchTimer = null;
 
+        let isReqNoAutoMode = true;
+        let isApplyingTransferPrefill = false;
+
+        const DEPT_META_STYLE = {
+            'Moldshop':     { color: '#096dd9', bg: '#e6f7ff', border: '#91d5ff', icon: 'fa-cubes-stacked' },
+            'Maintenance':  { color: '#d46b08', bg: '#fff7e6', border: '#ffd591', icon: 'fa-wrench' },
+            'Production':   { color: '#389e0d', bg: '#f6ffed', border: '#b7eb8f', icon: 'fa-industry' },
+            'Produksi':     { color: '#389e0d', bg: '#f6ffed', border: '#b7eb8f', icon: 'fa-industry' },
+            'GA/Secretary': { color: '#722ed1', bg: '#f9f0ff', border: '#d3adf7', icon: 'fa-building-user' },
+            'IT':           { color: '#08979c', bg: '#e6fffb', border: '#87e8de', icon: 'fa-laptop-code' },
+            'HRD':          { color: '#c41d7f', bg: '#fff0f6', border: '#ffadd2', icon: 'fa-users' },
+            'Lean':         { color: '#2f54eb', bg: '#f0f5ff', border: '#adc6ff', icon: 'fa-chart-line' },
+            'QA/QC/HSE':    { color: '#cf1322', bg: '#fff1f0', border: '#ffa39e', icon: 'fa-shield-halved' },
+            'LAB':          { color: '#531dab', bg: '#f9f0ff', border: '#d3adf7', icon: 'fa-flask' },
+            'Dev':          { color: '#1d39c4', bg: '#f0f5ff', border: '#adc6ff', icon: 'fa-compass-drafting' },
+            'Automation':   { color: '#0958d9', bg: '#e6f4ff', border: '#91caff', icon: 'fa-robot' },
+            'Warehouse':    { color: '#874d00', bg: '#fffbe6', border: '#ffe58f', icon: 'fa-warehouse' }
+        };
+
+        function renderDeptBadge(dept) {
+            const d = (dept || '').trim();
+            if (!d) return '<span style="color:var(--text-muted);">-</span>';
+            const m = DEPT_META_STYLE[d] || { color: '#475569', bg: '#f1f5f9', border: '#cbd5e1', icon: 'fa-sitemap' };
+            return `<span class="ant-badge" style="color:${m.color}; background:${m.bg}; border:1px solid ${m.border}; font-size:9.5px; font-weight:600; padding:1px 6px;"><i class="fa-solid ${m.icon}"></i> ${escapeHtml(d)}</span>`;
+        }
+
+        function ensureSelectOption(selEl, val) {
+            if (!selEl || !val) return;
+            const exists = Array.from(selEl.options).some(o => o.value === val);
+            if (!exists) {
+                const opt = document.createElement('option');
+                opt.value = val;
+                opt.textContent = val;
+                selEl.appendChild(opt);
+            }
+            selEl.value = val;
+        }
+
+        function selectDeptPill(dept) {
+            const sel = document.getElementById('filterDept');
+            if (sel) sel.value = dept || 'ALL';
+            document.querySelectorAll('#kpiDeptBar .dept-pill').forEach(el => {
+                el.classList.toggle('active', (el.getAttribute('data-dept') || 'ALL') === (dept || 'ALL'));
+            });
+            loadList();
+        }
+
+        function syncDeptPillFromSelect() {
+            const sel = document.getElementById('filterDept');
+            const dept = sel ? sel.value : 'ALL';
+            document.querySelectorAll('#kpiDeptBar .dept-pill').forEach(el => {
+                el.classList.toggle('active', (el.getAttribute('data-dept') || 'ALL') === dept);
+            });
+            loadList();
+        }
+
+        function renderDeptCounts(deptCounts) {
+            const mapIds = {
+                'ALL': 'deptCnt_ALL',
+                'Maintenance': 'deptCnt_Maintenance',
+                'Moldshop': 'deptCnt_Moldshop',
+                'Production': 'deptCnt_Production',
+                'GA/Secretary': 'deptCnt_GA_Secretary',
+                'IT': 'deptCnt_IT',
+                'HRD': 'deptCnt_HRD',
+                'Lean': 'deptCnt_Lean',
+                'QA/QC/HSE': 'deptCnt_QA_QC_HSE',
+                'LAB': 'deptCnt_LAB',
+                'Dev': 'deptCnt_Dev',
+                'Automation': 'deptCnt_Automation',
+                'Warehouse': 'deptCnt_Warehouse'
+            };
+            const dc = deptCounts || {};
+            Object.entries(mapIds).forEach(([k, id]) => {
+                const el = document.getElementById(id);
+                if (!el) return;
+                let cnt = Number(dc[k] || 0);
+                if (k === 'Production') cnt += Number(dc['Produksi'] || 0);
+                el.textContent = `(${cnt.toLocaleString('id-ID')})`;
+            });
+        }
+
+        function resetFilters() {
+            document.getElementById('searchInput').value = '';
+            document.getElementById('filterPlantAsal').value = 'ALL';
+            document.getElementById('filterPlantTujuan').value = 'ALL';
+            document.getElementById('filterDept').value = 'ALL';
+            document.getElementById('filterStatus').value = 'ALL';
+            document.getElementById('filterH2h').value = 'ALL';
+            const limEl = document.getElementById('filterLimit');
+            if (limEl) limEl.value = '250';
+            document.querySelectorAll('.kpi-chip').forEach(c => c.classList.remove('active'));
+            document.getElementById('chipTotal').classList.add('active');
+            document.querySelectorAll('#kpiDeptBar .dept-pill').forEach(el => {
+                el.classList.toggle('active', el.getAttribute('data-dept') === 'ALL');
+            });
+            loadList();
+        }
+
         // Inisialisasi
         window.addEventListener('DOMContentLoaded', () => {
             loadList();
             onDeptChange(document.getElementById('fDeptPemohon').value);
             updateRoutePreview();
+            setTimeout(checkPendingTransferPrefill, 150);
+        });
+        window.addEventListener('focus', () => {
+            checkPendingTransferPrefill();
+        });
+        window.addEventListener('storage', (e) => {
+            if (e && e.key === 'bppb_transfer_prefill_v1') checkPendingTransferPrefill();
         });
 
         function filterByStatus(st) {
@@ -2074,9 +2558,11 @@ if ($action === 'print_bppb') {
             const h2h         = encodeURIComponent(document.getElementById('filterH2h').value);
             const dept        = encodeURIComponent(document.getElementById('filterDept').value);
             const st          = encodeURIComponent(document.getElementById('filterStatus').value);
+            const limitEl     = document.getElementById('filterLimit');
+            const limit       = encodeURIComponent(limitEl ? limitEl.value : '250');
 
             try {
-                const res = await fetch(`department_request.php?action=list&q=${q}&plant_asal=${plantAsal}&plant_tujuan=${plantTujuan}&h2h=${h2h}&dept=${dept}&status=${st}&_t=${Date.now()}`);
+                const res = await fetch(`department_request.php?action=list&q=${q}&plant_asal=${plantAsal}&plant_tujuan=${plantTujuan}&h2h=${h2h}&dept=${dept}&status=${st}&limit=${limit}&_t=${Date.now()}`);
                 const json = await res.json();
                 if (json.status !== 'OK') throw new Error(json.message || 'Gagal memuat data.');
 
@@ -2090,11 +2576,24 @@ if ($action === 'print_bppb') {
                     document.getElementById('kpiDraft').innerText = Number(json.kpi.cnt_draft || 0).toLocaleString('id-ID');
                     document.getElementById('kpiRejected').innerText = Number(json.kpi.cnt_rejected || 0).toLocaleString('id-ID');
                 }
+                if (json.dept_counts) renderDeptCounts(json.dept_counts);
 
                 reqDataList = json.data || [];
+                const cntDisp = document.getElementById('lblReqCountDisplay');
+                if (cntDisp) cntDisp.textContent = `${reqDataList.length.toLocaleString('id-ID')} BPPB`;
+
                 renderTable();
             } catch (err) {
                 tbody.innerHTML = `<tr><td colspan="12" style="text-align:center; padding: 20px; color: var(--danger);"><i class="fa-solid fa-triangle-exclamation"></i> Terjadi kesalahan: ${escapeHtml(err.message)}</td></tr>`;
+            }
+        }
+        window.loadData = loadList;
+
+        function exportReqExcel() {
+            if (window.reqGrid && typeof window.reqGrid.exportExcel === 'function') {
+                window.reqGrid.exportExcel();
+            } else {
+                Swal.fire('Informasi', 'Tabel belum siap untuk diekspor.', 'info');
             }
         }
 
@@ -2109,7 +2608,7 @@ if ($action === 'print_bppb') {
             reqDataList.forEach((r, idx) => {
                 let badgeClass = 'status-pending';
                 let statusLabel = r.status;
-                if (r.status === 'PENDING') { badgeClass = 'status-pending'; statusLabel = 'Menunggu Persetujuan'; }
+                if (r.status === 'PENDING') { badgeClass = 'status-pending'; statusLabel = 'Menunggu Approval'; }
                 else if (r.status === 'APPROVED') { badgeClass = 'status-approved'; statusLabel = 'Disetujui (Ready)'; }
                 else if (r.status === 'COMPLETED') { badgeClass = 'status-completed'; statusLabel = 'Selesai'; }
                 else if (r.status === 'REJECTED') { badgeClass = 'status-rejected'; statusLabel = 'Ditolak'; }
@@ -2125,75 +2624,152 @@ if ($action === 'print_bppb') {
                 }
 
                 // Kolom Req No + Link AJU BC 2.7 jika sudah ditransfer
-                let reqNoHtml = `<strong style="color:var(--primary); font-family:monospace;">${escapeHtml(r.display_req_no)}</strong>`;
+                let reqNoHtml = `<strong style="color:var(--primary); font-family:monospace; font-size:10.5px;">${escapeHtml(r.display_req_no)}</strong>`;
                 if (r.display_nomor_aju) {
-                    reqNoHtml += `<div style="margin-top:3px;"><a href="javascript:void(0)" onclick="openInH2H('${escapeHtml(r.display_nomor_aju)}', '${escapeHtml(r.cmp_id)}', 'editor')" class="badge-h2h-link" title="Buka Dokumen BC 2.7 di Form Editor"><i class="fa-solid fa-link"></i> BC 2.7: ${escapeHtml(r.display_nomor_aju)}</a></div>`;
+                    reqNoHtml += `<div style="margin-top:2px;"><a href="javascript:void(0)" onclick="openInH2H('${escapeHtml(r.display_nomor_aju)}', '${escapeHtml(r.cmp_id)}', 'editor')" class="badge-h2h-link" title="Buka Dokumen BC 2.7 di Form Editor"><i class="fa-solid fa-link"></i> BC 2.7: ${escapeHtml(r.display_nomor_aju)}</a></div>`;
                 }
+                const exportReqVal = r.display_nomor_aju ? `${r.display_req_no} (${r.display_nomor_aju})` : (r.display_req_no || '');
 
                 // Kolom Rute Plant
                 const routeHtml = `<div style="display:flex; align-items:center; gap:3px;">${renderPlantBadge(r.cmp_id)} <i class="fa-solid fa-arrow-right" style="color:var(--primary); font-size:9px;"></i> ${renderPlantBadge(r.display_plant_tujuan || 'FRM-2')}</div>`;
 
                 // Kolom Departemen
-                const deptHtml = `<div><strong>${escapeHtml(r.display_dept_pemohon)}</strong></div><div style="color:var(--text-muted); font-size:10px;">➔ ${escapeHtml(r.display_dept_tujuan || 'GUDANG')}</div>`;
+                const deptHtml = `<div style="display:flex; align-items:center; gap:4px; flex-wrap:wrap;">${renderDeptBadge(r.display_dept_pemohon)} <span style="color:var(--text-muted); font-size:9.5px;">➔ ${escapeHtml(r.display_dept_tujuan || 'Warehouse')}</span></div>`;
 
                 // Status & H2H badge
                 let h2hBadge = '';
                 if (r.display_nomor_aju) {
-                    h2hBadge = `<div style="margin-top:3px;"><span class="status-badge status-completed" style="font-size:9px;"><i class="fa-solid fa-check-double"></i> BC 2.7 Ready</span></div>`;
+                    h2hBadge = `<div style="margin-top:2px;"><span class="status-badge status-completed" style="font-size:8.5px;"><i class="fa-solid fa-check-double"></i> BC 2.7 Ready</span></div>`;
                 }
 
                 // Action Buttons
                 let h2hActionBtn = '';
                 if (r.display_nomor_aju) {
-                    h2hActionBtn = `<button type="button" class="btn-action btn-success" style="padding:2px 7px; height:24px; font-size:10px; font-weight:700;" onclick="openInH2H('${escapeHtml(r.display_nomor_aju)}', '${escapeHtml(r.cmp_id)}', 'editor')" title="Buka Dokumen BC 2.7 di Form Editor Dokumen"><i class="fa-solid fa-file-invoice"></i> BC 2.7</button>`;
+                    h2hActionBtn = `<button type="button" class="ant-btn ant-btn-sm ant-btn-success" style="font-weight:700;" onclick="openInH2H('${escapeHtml(r.display_nomor_aju)}', '${escapeHtml(r.cmp_id)}', 'editor')" title="Buka Dokumen BC 2.7 di Form Editor Dokumen"><i class="fa-solid fa-file-invoice"></i> BC 2.7</button>`;
                 } else {
-                    h2hActionBtn = `<button type="button" class="btn-action btn-warning" style="padding:2px 7px; height:24px; font-size:10px; font-weight:700; background:#fa8c16; color:#fff;" onclick="transferToH2H('${r.id}', '${escapeHtml(r.display_req_no)}', '${escapeHtml(r.cmp_id)}', '${escapeHtml(r.display_plant_tujuan || '')}')" title="Transfer BPPB ke Host to Host (Dokumen BC 2.7 Antar Framas)"><i class="fa-solid fa-paper-plane"></i> Transfer BC 2.7</button>`;
+                    h2hActionBtn = `<button type="button" class="ant-btn ant-btn-sm" style="font-weight:700; background:#fa8c16; border-color:#fa8c16; color:#fff;" onclick="transferToH2H('${r.id}', '${escapeHtml(r.display_req_no)}', '${escapeHtml(r.cmp_id)}', '${escapeHtml(r.display_plant_tujuan || '')}')" title="Transfer BPPB ke Host to Host (Dokumen BC 2.7 Antar Framas)"><i class="fa-solid fa-paper-plane"></i> Transfer BC 2.7</button>`;
                 }
 
+                const totalQtyNum = Number(r.total_qty || 0);
+                const itemCountNum = Number(r.item_count || 0);
+
                 html += `
-                    <tr>
-                        <td style="text-align:center; color:var(--text-muted); font-family:monospace; font-size:11px;">${idx + 1}</td>
-                        <td>${reqNoHtml}</td>
-                        <td style="font-size:11px;">${escapeHtml(r.display_req_date || '-')}</td>
-                        <td>${routeHtml}</td>
-                        <td>${deptHtml}</td>
-                        <td><span style="font-size:10px; background:rgba(0,0,0,0.05); padding:2px 6px; border-radius:3px;">${escapeHtml(r.klas || 'General')}</span></td>
-                        <td><span style="font-family:monospace; font-size:11px;">${escapeHtml(r.display_wo_no || '-')}</span></td>
-                        <td style="text-align:center;"><strong>${Number(r.item_count || 0)}</strong></td>
-                        <td style="text-align:right; font-weight:700;">${Number(r.total_qty || 0).toLocaleString('id-ID', {minimumFractionDigits:2, maximumFractionDigits:2})}</td>
-                        <td style="text-align:center;"><span class="status-badge ${badgeClass}">${statusLabel}</span>${h2hBadge}</td>
-                        <td><div style="max-width:160px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(r.note || '')}">${audit}</div></td>
+                    <tr data-id="${r.id}">
+                        <td style="text-align:center; color:var(--text-muted); font-family:monospace; font-size:10px;" data-export-num="${idx + 1}">${idx + 1}</td>
+                        <td data-export-val="${escapeHtml(exportReqVal)}">${reqNoHtml}</td>
+                        <td style="font-size:10px; font-family:monospace;" data-export-val="${escapeHtml(r.display_req_date || '')}">${escapeHtml(r.display_req_date || '-')}</td>
+                        <td data-export-val="${escapeHtml((r.cmp_id || '') + ' -> ' + (r.display_plant_tujuan || 'FRM-2'))}">${routeHtml}</td>
+                        <td data-export-val="${escapeHtml((r.display_dept_pemohon || '') + ' -> ' + (r.display_dept_tujuan || ''))}">${deptHtml}</td>
+                        <td data-export-val="${escapeHtml(r.klas || 'General')}"><span class="ant-badge" style="font-size:9px; background:rgba(0,0,0,0.05); color:var(--text-main); border:1px solid var(--border-color);">${escapeHtml(r.klas || 'General')}</span></td>
+                        <td data-export-val="${escapeHtml(r.display_wo_no || '')}"><span style="font-family:monospace; font-size:10px;">${escapeHtml(r.display_wo_no || '-')}</span></td>
+                        <td style="text-align:center;" data-export-num="${itemCountNum}"><strong>${itemCountNum}</strong></td>
+                        <td style="text-align:right; font-weight:700;" data-export-num="${totalQtyNum}">${totalQtyNum.toLocaleString('id-ID', {minimumFractionDigits:2, maximumFractionDigits:2})}</td>
+                        <td style="text-align:center;" data-export-val="${escapeHtml(statusLabel)}"><span class="status-badge ${badgeClass}">${statusLabel}</span>${h2hBadge}</td>
+                        <td data-export-val="${escapeHtml(r.note || '')}"><div style="max-width:170px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(r.note || '')}">${audit}</div></td>
                         <td style="text-align:center; white-space:nowrap;">
-                            <button type="button" class="btn-action btn-default" style="padding:2px 6px; height:24px;" onclick="printBppb('${r.id}')" title="Cetak Formulir BPPB Resmi"><i class="fa-solid fa-print"></i></button>
-                            ${h2hActionBtn}
-                            ${(r.status === 'PENDING') ? `
-                                <button type="button" class="btn-action btn-success" style="padding:2px 6px; height:24px;" onclick="approveRequest('${r.id}', '${escapeHtml(r.display_req_no)}')" title="Setujui"><i class="fa-solid fa-check"></i></button>
-                                <button type="button" class="btn-action btn-danger" style="padding:2px 6px; height:24px;" onclick="rejectRequest('${r.id}', '${escapeHtml(r.display_req_no)}')" title="Tolak"><i class="fa-solid fa-xmark"></i></button>
-                            ` : ''}
-                            ${(r.status === 'APPROVED' && !r.display_nomor_aju) ? `
-                                <button type="button" class="btn-action btn-primary" style="padding:2px 6px; height:24px;" onclick="completeRequest('${r.id}', '${escapeHtml(r.display_req_no)}')" title="Tandai Selesai Dikeluarkan"><i class="fa-solid fa-box-open"></i></button>
-                            ` : ''}
-                            ${(r.status === 'DRAFT' || r.status === 'PENDING') ? `
-                                <button type="button" class="btn-action btn-default" style="padding:2px 6px; height:24px;" onclick="editRequest('${r.id}')" title="Edit"><i class="fa-solid fa-pen"></i></button>
-                                <button type="button" class="btn-action btn-default" style="padding:2px 6px; height:24px; color:var(--danger);" onclick="deleteRequest('${r.id}', '${escapeHtml(r.display_req_no)}')" title="Hapus"><i class="fa-solid fa-trash"></i></button>
-                            ` : ''}
+                            <div style="display:inline-flex; align-items:center; gap:3px;">
+                                <button type="button" class="ant-btn ant-btn-sm" onclick="printBppb('${r.id}')" title="Cetak Formulir BPPB Resmi"><i class="fa-solid fa-print"></i></button>
+                                ${h2hActionBtn}
+                                ${(r.status === 'PENDING') ? `
+                                    <button type="button" class="ant-btn ant-btn-sm ant-btn-success" onclick="approveRequest('${r.id}', '${escapeHtml(r.display_req_no)}')" title="Setujui"><i class="fa-solid fa-check"></i></button>
+                                    <button type="button" class="ant-btn ant-btn-sm btn-danger" onclick="rejectRequest('${r.id}', '${escapeHtml(r.display_req_no)}')" title="Tolak"><i class="fa-solid fa-xmark"></i></button>
+                                ` : ''}
+                                ${(r.status === 'APPROVED' && !r.display_nomor_aju) ? `
+                                    <button type="button" class="ant-btn ant-btn-sm ant-btn-primary" onclick="completeRequest('${r.id}', '${escapeHtml(r.display_req_no)}')" title="Tandai Selesai Dikeluarkan"><i class="fa-solid fa-box-open"></i></button>
+                                ` : ''}
+                                ${(r.status === 'DRAFT' || r.status === 'PENDING') ? `
+                                    <button type="button" class="ant-btn ant-btn-sm" onclick="editRequest('${r.id}')" title="Edit"><i class="fa-solid fa-pen"></i></button>
+                                    <button type="button" class="ant-btn ant-btn-sm" style="color:var(--danger);" onclick="deleteRequest('${r.id}', '${escapeHtml(r.display_req_no)}')" title="Hapus"><i class="fa-solid fa-trash"></i></button>
+                                ` : ''}
+                            </div>
                         </td>
                     </tr>
                 `;
             });
             tbody.innerHTML = html;
+
+            if (typeof AntEnterpriseGrid !== 'undefined') {
+                if (window.reqGrid) {
+                    window.reqGrid.refresh();
+                } else {
+                    window.reqGrid = new AntEnterpriseGrid('#reqTable', {
+                        gridId: 'dept_request_grid',
+                        enableSort: true,
+                        enableResize: true,
+                        enableContextMenu: true,
+                        enablePagination: false,
+                        skipCols: [11],
+                        exportTitle: 'Department_Request_BPPB',
+                        onEdit: (tr) => {
+                            const id = tr && tr.getAttribute('data-id');
+                            if (id) editRequest(id);
+                        }
+                    });
+                }
+            }
+        }
+
+        // --- AUTO REQ_NO GENERATOR (DEPT-YYYY-MM-DD-SEQ) ---
+        function setReqNoModeBadge(mode) {
+            const badge = document.getElementById('reqNoModeBadge');
+            if (!badge) return;
+            if (mode === 'auto') {
+                badge.textContent = 'Otomatis: DEPT-YYYY-MM-DD-SEQ';
+                badge.style.color = '#096dd9';
+            } else if (mode === 'saved') {
+                badge.textContent = 'Nomor Tersimpan';
+                badge.style.color = '#389e0d';
+            } else {
+                badge.textContent = 'Mode Manual';
+                badge.style.color = '#d46b08';
+            }
+        }
+
+        function markReqNoManual() {
+            const v = document.getElementById('fReqNo').value.trim();
+            if (!v) {
+                isReqNoAutoMode = true;
+                setReqNoModeBadge('auto');
+            } else {
+                isReqNoAutoMode = false;
+                setReqNoModeBadge('manual');
+            }
+        }
+
+        function forceAutoReqNo() {
+            isReqNoAutoMode = true;
+            setReqNoModeBadge('auto');
+            previewReqNo();
+        }
+
+        function refreshAutoReqNoIfAuto() {
+            const existingId = document.getElementById('fId').value;
+            if (isReqNoAutoMode && !existingId) {
+                previewReqNo();
+            }
+        }
+
+        async function previewReqNo(deptOverride = null, dateOverride = null) {
+            const dept = deptOverride || document.getElementById('fDeptPemohon').value || 'Maintenance';
+            const reqDate = dateOverride || document.getElementById('fReqDate').value || new Date().toISOString().substring(0, 10);
+            try {
+                const res = await fetch(`department_request.php?action=preview_req_no&dept=${encodeURIComponent(dept)}&req_date=${encodeURIComponent(reqDate)}&_t=${Date.now()}`);
+                const json = await res.json();
+                if (json.status === 'OK' && json.req_no && isReqNoAutoMode) {
+                    document.getElementById('fReqNo').value = json.req_no;
+                    setReqNoModeBadge('auto');
+                }
+            } catch (e) {}
         }
 
         // --- FORM CREATION & EDITING ---
         function onPlantAsalChange() {
             const pAsal = document.getElementById('fPlantAsal').value;
+            syncPlantTujuanOptions();
             const pTujuanSelect = document.getElementById('fPlantTujuan');
             if (pTujuanSelect.value === pAsal) {
-                // Auto switch ke plant lain agar tidak sama
                 if (pAsal === 'FRM-1') pTujuanSelect.value = 'FRM-2';
-                else if (pAsal === 'FRM-2') pTujuanSelect.value = 'FRM-1';
-                else if (pAsal === 'FRM-3') pTujuanSelect.value = 'FRM-1';
-                else if (pAsal === 'PDPLB') pTujuanSelect.value = 'FRM-1';
+                else pTujuanSelect.value = 'FRM-1';
             }
             updateRoutePreview();
         }
@@ -2201,9 +2777,12 @@ if ($action === 'print_bppb') {
         function updateRoutePreview() {
             const pAsal = document.getElementById('fPlantAsal') ? document.getElementById('fPlantAsal').value : 'FRM-1';
             const pTujuan = document.getElementById('fPlantTujuan') ? document.getElementById('fPlantTujuan').value : 'FRM-2';
+            const dPemohon = document.getElementById('fDeptPemohon') ? document.getElementById('fDeptPemohon').value : 'Maintenance';
+            const dTujuan = document.getElementById('fDeptTujuan') ? document.getElementById('fDeptTujuan').value : 'Warehouse';
 
             const originBadge = document.getElementById('badgeOriginPlant');
             const destBadge = document.getElementById('badgeDestPlant');
+            const deptBadge = document.getElementById('badgeRouteDept');
 
             const plantNames = {
                 'FRM-1': 'framas 1',
@@ -2214,6 +2793,13 @@ if ($action === 'print_bppb') {
 
             if (originBadge) originBadge.innerHTML = `<i class="fa-solid fa-industry"></i> Asal: <strong>${plantNames[pAsal] || pAsal}</strong>`;
             if (destBadge) destBadge.innerHTML = `<i class="fa-solid fa-location-dot"></i> Tujuan: <strong>${plantNames[pTujuan] || pTujuan}</strong>`;
+            if (deptBadge) deptBadge.innerHTML = `<i class="fa-solid fa-building-user"></i> ${escapeHtml(dPemohon)} ➔ ${escapeHtml(dTujuan)}`;
+        }
+
+        function onDeptFormChange(dept) {
+            onDeptChange(dept);
+            updateRoutePreview();
+            refreshAutoReqNoIfAuto();
         }
 
         function onDeptChange(dept) {
@@ -2223,16 +2809,16 @@ if ($action === 'print_bppb') {
             if (hintBox) hintBox.style.display = 'none';
 
             if (dept === 'Maintenance') {
-                if (hintText) hintText.innerText = 'Departemen Maintenance aktif: Kategori barang difokuskan ke Mesin, Part Mesin, Tools & Equipment.';
-                if (pickerKlas) pickerKlas.value = 'Part Machine';
+                if (hintText) hintText.innerText = 'Departemen Maintenance aktif: Kategori barang difokuskan ke Mesin, Sparepart, Tools & Equipment.';
+                if (pickerKlas) pickerKlas.value = 'Sparepart';
             } else if (dept === 'Moldshop') {
                 if (hintText) hintText.innerText = 'Departemen Moldshop aktif: Kategori barang difokuskan ke Mold, Sparepart Mold & Tooling.';
                 if (pickerKlas) pickerKlas.value = 'Mold';
-            } else if (dept === 'Produksi') {
-                if (hintText) hintText.innerText = 'Departemen Produksi aktif: Kategori barang difokuskan ke Raw Materials, WIP & Consumables.';
+            } else if (dept === 'Production' || dept === 'Produksi') {
+                if (hintText) hintText.innerText = 'Departemen Production aktif: Kategori barang difokuskan ke Raw Materials & WIP.';
                 if (pickerKlas) pickerKlas.value = 'Raw Materials';
             } else {
-                if (hintText) hintText.innerText = `Departemen ${dept} aktif: Silakan pilih item barang sesuai kebutuhan dari master barang atau input manual.`;
+                if (hintText) hintText.innerText = `Departemen ${dept} aktif: Silakan pilih item barang sesuai kebutuhan dari master barang.`;
                 if (pickerKlas) pickerKlas.value = 'ALL';
             }
         }
@@ -2242,11 +2828,7 @@ if ($action === 'print_bppb') {
             const pTujuan = document.getElementById('fPlantTujuan');
             if (!pTujuan || !pAsal) return;
             Array.from(pTujuan.options).forEach(opt => {
-                if (opt.value === pAsal) {
-                    opt.disabled = true;
-                } else {
-                    opt.disabled = false;
-                }
+                opt.disabled = (opt.value === pAsal);
             });
             if (pTujuan.value === pAsal) {
                 const firstAvail = Array.from(pTujuan.options).find(o => !o.disabled);
@@ -2255,23 +2837,27 @@ if ($action === 'print_bppb') {
         }
 
         function openCreateModal() {
-            const currentCmp = document.getElementById('fCmpId').value || 'FRM-1';
+            const sessionCmp = document.getElementById('fCmpId').value || 'FRM-1';
+            const activePlant = (sessionCmp === 'SYSTEM' || sessionCmp === '*') ? 'FRM-1' : sessionCmp;
+            const today = new Date().toISOString().substring(0, 10);
+
             document.getElementById('fId').value = '';
-            document.getElementById('fPlantAsal').value = currentCmp;
+            ensureSelectOption(document.getElementById('fPlantAsal'), activePlant);
             syncPlantTujuanOptions();
             document.getElementById('fReqNo').value = '';
-            document.getElementById('fReqDate').value = new Date().toISOString().substring(0, 10);
-            document.getElementById('fNeedDate').value = new Date().toISOString().substring(0, 10);
+            document.getElementById('fReqDate').value = today;
+            document.getElementById('fNeedDate').value = today;
             document.getElementById('fDeptPemohon').value = 'Maintenance';
-            document.getElementById('fDeptTujuan').value = 'GUDANG UTAMA';
+            document.getElementById('fDeptTujuan').value = 'Warehouse';
             document.getElementById('fWoNo').value = '';
             document.getElementById('fNote').value = '';
             document.getElementById('fItemsTbody').innerHTML = '';
             onDeptChange('Maintenance');
             updateRoutePreview();
             updateItemCount();
-            document.getElementById('formTitle').innerHTML = '<i class="fa-solid fa-file-pen" style="color:var(--primary); margin-right:6px;"></i> Buat Permintaan & Pengeluaran Barang Antar Plant (BPPB)';
+            document.getElementById('formTitle').innerHTML = '<i class="fa-solid fa-file-pen" style="color:var(--primary); margin-right:6px;"></i> Buat Request Transfer Plant & Pengeluaran Barang (BPPB)';
             openModal('modalReqForm');
+            forceAutoReqNo();
         }
 
         async function editRequest(id) {
@@ -2281,15 +2867,17 @@ if ($action === 'print_bppb') {
                 if (json.status !== 'OK') throw new Error(json.message);
 
                 const h = json.header;
+                isReqNoAutoMode = false;
+                setReqNoModeBadge('saved');
                 document.getElementById('fId').value = h.id;
-                document.getElementById('fPlantAsal').value = h.cmp_id || 'FRM-1';
+                ensureSelectOption(document.getElementById('fPlantAsal'), h.cmp_id || 'FRM-1');
                 syncPlantTujuanOptions();
                 document.getElementById('fPlantTujuan').value = h.plant_tujuan || ((h.cmp_id === 'FRM-1') ? 'FRM-2' : 'FRM-1');
                 document.getElementById('fReqNo').value = h.display_req_no;
                 document.getElementById('fReqDate').value = h.display_req_date;
                 document.getElementById('fNeedDate').value = h.need_date || h.display_req_date;
-                document.getElementById('fDeptPemohon').value = h.display_dept_pemohon;
-                document.getElementById('fDeptTujuan').value = h.display_dept_tujuan;
+                ensureSelectOption(document.getElementById('fDeptPemohon'), h.display_dept_pemohon || 'Maintenance');
+                ensureSelectOption(document.getElementById('fDeptTujuan'), h.display_dept_tujuan || 'Warehouse');
                 document.getElementById('fPic').value = h.pic || '';
                 document.getElementById('fWoNo').value = h.display_wo_no || '';
                 document.getElementById('fNote').value = h.note || '';
@@ -2493,14 +3081,19 @@ if ($action === 'print_bppb') {
                 return;
             }
 
-            if (missingEksBc.length > 0) {
-                Swal.fire({
-                    icon: 'warning',
-                    title: 'Dokumen Asal (Eks BC) Wajib Ditentukan',
-                    html: `Item barang berikut belum memiliki Dokumen Pabean Asal (Eks BC / Trace Bahan Baku):<br><br><div style="text-align:left; background:#fff1f0; border:1px solid #ffa39e; padding:8px 12px; border-radius:4px; font-size:11.5px; font-weight:600; color:#cf1322;">${missingEksBc.join('<br>')}</div><br>Silakan klik tombol <em>'Wajib Tautkan Asal Material'</em> pada tabel barang sebelum mengajukan BPPB untuk transfer BC 2.7.`,
-                    confirmButtonColor: '#1890ff'
+            if (missingEksBc.length > 0 && status !== 'DRAFT') {
+                const previewList = missingEksBc.slice(0, 8).map(s => escapeHtml(s)).join('<br>') +
+                    (missingEksBc.length > 8 ? `<br>...dan ${missingEksBc.length - 8} item lainnya` : '');
+                const confirmEks = await Swal.fire({
+                    icon: 'info',
+                    title: 'Sebagian Item Belum Memiliki Eks BC',
+                    html: `Item berikut belum tertaut ke Dokumen Pabean Asal (Eks BC):<br><br><div style="text-align:left; background:#fffbe6; border:1px solid #ffe58f; padding:8px 12px; border-radius:4px; font-size:11px; font-weight:600; color:#874d00; max-height:150px; overflow-y:auto;">${previewList}</div><br><small style="color:var(--text-muted);">Permintaan tetap dapat diajukan sekarang dan dokumen Eks BC dapat dilengkapi sebelum Transfer BC 2.7 (H2H).</small>`,
+                    showCancelButton: true,
+                    confirmButtonColor: '#1890ff',
+                    confirmButtonText: 'Tetap Ajukan BPPB',
+                    cancelButtonText: 'Batal / Lengkapi Eks BC'
                 });
-                return;
+                if (!confirmEks.isConfirmed) return;
             }
 
             const payload = {
@@ -2640,9 +3233,33 @@ if ($action === 'print_bppb') {
         }
 
         // --- ITEM PICKER MODAL SEARCH ---
+        function selectKlasCard(klas, el) {
+            document.querySelectorAll('#klasCardGrid .klas-card').forEach(c => c.classList.remove('active'));
+            if (el) el.classList.add('active');
+            document.getElementById('pickerKlas').value = klas;
+            runPickerSearch();
+        }
+
+        function togglePickerFullscreen() {
+            const card = document.getElementById('modalItemPickerCard');
+            const icon = document.getElementById('iconFullscreen');
+            if (!card) return;
+            card.classList.toggle('is-maximized');
+            if (card.classList.contains('is-maximized')) {
+                if (icon) icon.className = 'fa-solid fa-down-left-and-up-right-to-center';
+            } else {
+                if (icon) icon.className = 'fa-solid fa-up-right-and-down-left-from-center';
+            }
+        }
+
         function openItemPickerModal() {
-            const dept = document.getElementById('fDeptPemohon').value;
             document.getElementById('pickerSearch').value = '';
+            const allCard = document.querySelector('#klasCardGrid .klas-card[data-klas="ALL"]');
+            if (allCard) {
+                document.querySelectorAll('#klasCardGrid .klas-card').forEach(c => c.classList.remove('active'));
+                allCard.classList.add('active');
+            }
+            document.getElementById('pickerKlas').value = 'ALL';
             runPickerSearch();
             openModal('modalItemPicker');
         }
@@ -2765,8 +3382,8 @@ if ($action === 'print_bppb') {
             document.getElementById('traceSearch').value = '';
             
             const traceKlasSel = document.getElementById('traceKlas');
-            if (klas === 'Mold' || klas === 'Machine' || klas === 'Part Machine') {
-                traceKlasSel.value = 'Part Machine';
+            if (klas === 'Mold' || klas === 'Machine' || klas === 'Sparepart' || klas === 'Part Machine') {
+                traceKlasSel.value = 'Sparepart';
             } else {
                 traceKlasSel.value = 'Raw Materials';
             }
@@ -2963,6 +3580,93 @@ if ($action === 'print_bppb') {
             if (w) w.focus();
         }
 
+        // --- PREFILL INTEGRASI DARI MASTER BARANG (KLIK KANAN -> REQUEST TRANSFER PLANT) ---
+        async function checkPendingTransferPrefill() {
+            if (isApplyingTransferPrefill) return;
+            let raw = null;
+            try { raw = localStorage.getItem('bppb_transfer_prefill_v1'); } catch (e) { return; }
+            if (!raw) return;
+
+            let data = null;
+            try { data = JSON.parse(raw); } catch (e) {
+                try { localStorage.removeItem('bppb_transfer_prefill_v1'); } catch (e2) {}
+                return;
+            }
+            if (!data || !Array.isArray(data.items) || data.items.length === 0) return;
+            if (data.ts && (Date.now() - Number(data.ts)) > 600000) {
+                try { localStorage.removeItem('bppb_transfer_prefill_v1'); } catch (e2) {}
+                return;
+            }
+
+            isApplyingTransferPrefill = true;
+            try {
+                try { localStorage.removeItem('bppb_transfer_prefill_v1'); } catch (e2) {}
+
+                const today = new Date().toISOString().substring(0, 10);
+                const sessionCmp = document.getElementById('fCmpId').value || 'FRM-1';
+                const fPlantAsalEl = document.getElementById('fPlantAsal');
+                let chosenPlantAsal = data.plant_asal || ((sessionCmp === 'SYSTEM' || sessionCmp === '*') ? 'FRM-1' : sessionCmp);
+                if (fPlantAsalEl && fPlantAsalEl.disabled) {
+                    chosenPlantAsal = fPlantAsalEl.value || chosenPlantAsal;
+                } else if (fPlantAsalEl) {
+                    ensureSelectOption(fPlantAsalEl, chosenPlantAsal);
+                }
+
+                syncPlantTujuanOptions();
+                const chosenDept = data.dept_pemohon || data.items.find(x => x.dept)?.dept || 'Maintenance';
+
+                document.getElementById('fId').value = '';
+                document.getElementById('fReqDate').value = today;
+                document.getElementById('fNeedDate').value = today;
+                ensureSelectOption(document.getElementById('fDeptPemohon'), chosenDept);
+                document.getElementById('fDeptTujuan').value = 'Warehouse';
+                document.getElementById('fWoNo').value = '';
+                document.getElementById('fNote').value = `Request Transfer Plant dari Master Barang (${data.items.length} item)`;
+                document.getElementById('fItemsTbody').innerHTML = '';
+
+                isReqNoAutoMode = true;
+                setReqNoModeBadge('auto');
+                onDeptChange(chosenDept);
+                updateRoutePreview();
+                updateItemCount();
+                document.getElementById('formTitle').innerHTML = `<i class="fa-solid fa-truck-fast" style="color:var(--primary); margin-right:6px;"></i> Request Transfer Plant dari Master Barang (${data.items.length} Item)`;
+                openModal('modalReqForm');
+
+                previewReqNo(chosenDept, today);
+
+                const res = await fetch('department_request.php?action=lookup_prefill_items', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        plant_asal: chosenPlantAsal,
+                        items: data.items
+                    })
+                });
+                const json = await res.json();
+                if (json.status === 'OK' && Array.isArray(json.data) && json.data.length > 0) {
+                    document.getElementById('fItemsTbody').innerHTML = '';
+                    json.data.forEach(it => addItemRow(it));
+                    updateItemCount();
+                } else {
+                    data.items.forEach(it => addItemRow({
+                        kode_barang: it.kode_barang || '',
+                        nama_barang: it.nama_barang || '',
+                        sat: it.sat || 'PCE',
+                        klas: it.klas || 'General',
+                        qty_req: 1,
+                        source_type: 'bc_material',
+                        note: it.dept ? `Dept: ${it.dept}` : ''
+                    }));
+                    updateItemCount();
+                }
+            } catch (err) {
+                console.error('Prefill Transfer Plant error:', err);
+            } finally {
+                isApplyingTransferPrefill = false;
+            }
+        }
+        window.checkPendingTransferPrefill = checkPendingTransferPrefill;
+
         // --- UTILS ---
         function openModal(id) { document.getElementById(id).style.display = 'flex'; }
         function closeModal(id) { document.getElementById(id).style.display = 'none'; }
@@ -2971,5 +3675,6 @@ if ($action === 'print_bppb') {
             return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
         }
     </script>
+    <script src="/assets/winline_i18n.js"></script>
 </body>
 </html>

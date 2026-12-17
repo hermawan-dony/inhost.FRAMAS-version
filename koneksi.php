@@ -143,13 +143,18 @@ if (!function_exists('ceisa_switch_company_db')) {
             if (strtoupper($clean) === 'SNUDB' || strtolower($clean) === 'snu') {
                 $dbName = 'SNUDB';
             } else {
-                $esc = mysqli_real_escape_string($koneksi, $clean);
                 try {
-                    $q = @mysqli_query($koneksi, "SELECT db_mode, db_name FROM `$masterDb`.`bc_ceisa_company` WHERE (cmp_id = '$esc' OR db_name = '$esc' OR LOWER(subdomain) = LOWER('$esc')) AND is_active = 1 LIMIT 1");
-                    if ($q && $r = mysqli_fetch_assoc($q)) {
-                        if (($r['db_mode'] ?? '') === 'dedicated' && !empty($r['db_name'])) {
-                            $dbName = $r['db_name'];
+                    $stmt = @mysqli_prepare($koneksi, "SELECT db_mode, db_name FROM `$masterDb`.`bc_ceisa_company` WHERE (cmp_id = ? OR db_name = ? OR LOWER(subdomain) = LOWER(?)) AND is_active = 1 LIMIT 1");
+                    if ($stmt) {
+                        mysqli_stmt_bind_param($stmt, "sss", $clean, $clean, $clean);
+                        mysqli_stmt_execute($stmt);
+                        $q = mysqli_stmt_get_result($stmt);
+                        if ($q && $r = mysqli_fetch_assoc($q)) {
+                            if (($r['db_mode'] ?? '') === 'dedicated' && !empty($r['db_name'])) {
+                                $dbName = $r['db_name'];
+                            }
                         }
+                        mysqli_stmt_close($stmt);
                     }
                 } catch (Throwable $e) {
                     // Fallback to master DB if query fails
@@ -208,6 +213,7 @@ if (!function_exists('ceisa_doc_catalog')) {
             '28'  => ['label' => 'BC 2.8 — Impor dari PLB',                               'type' => 'inbound',  'group' => 'plb',   'short' => 'BC 2.8',       'color' => '#13c2c2'],
             '40'  => ['label' => 'BC 4.0 — Pemasukan dari Lokal ke TPB',                  'type' => 'inbound',  'group' => 'tpb',   'short' => 'BC 4.0',       'color' => '#13c2c2'],
             '611' => ['label' => 'PPKEK 6.1.1 — Pemasukan ke KEK dari Luar Negeri',        'type' => 'inbound',  'group' => 'ppkek', 'short' => 'PPKEK 6.1.1', 'color' => '#722ed1'],
+            '612' => ['label' => 'PPKEK 6.1.2 — Pemasukan ke KEK dari TPB / Bebas',        'type' => 'inbound',  'group' => 'ppkek', 'short' => 'PPKEK 6.1.2', 'color' => '#722ed1'],
             '613' => ['label' => 'PPKEK 6.1.3 — Pemasukan ke KEK dari Lokal',              'type' => 'inbound',  'group' => 'ppkek', 'short' => 'PPKEK 6.1.3', 'color' => '#722ed1'],
 
             // GRUP PENGELUARAN (OUTBOUND)
@@ -255,7 +261,7 @@ if (!function_exists('ceisa_resolve_allowed_docs')) {
         $docs = [];
         // 1. PPKEK / KEK: Dokumen PPKEK (611, 613, 631) serta BC 2.5 dan BC 4.1
         if (in_array('ppkek', $roles) || in_array('kek', $roles)) {
-            $docs = array_merge($docs, ['611', '613', '631', '25', '41']);
+            $docs = array_merge($docs, ['611', '612', '613', '631', '25', '41']);
         }
         // 2. TPB: Dokumen TPB standar (16, 28, 33, 331 dikecualikan karena dokumen PLB / PDPLB)
         if (in_array('tpb', $roles)) {
@@ -322,5 +328,72 @@ if (!function_exists('ceisa_get_effective_allowed_docs')) {
             return (array)$companyAllowedDocs;
         }
         return array_values(array_intersect($userDocs, (array)$companyAllowedDocs));
+    }
+}
+
+if (!function_exists('ceisa_ensure_user_dept_pref_columns')) {
+    function ceisa_ensure_user_dept_pref_columns($koneksi) {
+        static $done = false;
+        if ($done || !$koneksi) return;
+        $done = true;
+        foreach (['last_dept', 'last_dept_material'] as $col) {
+            $q = @$koneksi->query("SHOW COLUMNS FROM bc_ceisa_login LIKE '{$col}'");
+            if ($q && $q->num_rows === 0) {
+                @$koneksi->query("ALTER TABLE bc_ceisa_login ADD COLUMN `{$col}` VARCHAR(60) NULL DEFAULT NULL");
+            }
+        }
+    }
+}
+
+if (!function_exists('ceisa_get_user_last_dept')) {
+    function ceisa_get_user_last_dept($koneksi, $userId, $scope = 'stock_transfer') {
+        $col = ($scope === 'material') ? 'last_dept_material' : 'last_dept';
+        $uid = strtolower(trim((string)$userId));
+        if ($uid !== '' && $koneksi) {
+            ceisa_ensure_user_dept_pref_columns($koneksi);
+            $stmt = $koneksi->prepare("SELECT `{$col}` AS d FROM bc_ceisa_login WHERE LOWER(user_id) = ? AND `{$col}` IS NOT NULL ORDER BY updated_at DESC, (cmp_id != '*') DESC LIMIT 1");
+            if ($stmt) {
+                $stmt->bind_param("s", $uid);
+                $stmt->execute();
+                $res = $stmt->get_result();
+                if ($res && ($row = $res->fetch_assoc())) {
+                    $stmt->close();
+                    return (string)($row['d'] ?? '');
+                }
+                $stmt->close();
+            }
+        }
+        $cookieKey = 'ceisa_last_dept_' . $scope . '_' . ($uid ?: 'guest');
+        if (isset($_COOKIE[$cookieKey])) {
+            return (string)$_COOKIE[$cookieKey];
+        }
+        if (isset($_SESSION['last_dept_' . $scope])) {
+            return (string)$_SESSION['last_dept_' . $scope];
+        }
+        return '';
+    }
+}
+
+if (!function_exists('ceisa_set_user_last_dept')) {
+    function ceisa_set_user_last_dept($koneksi, $userId, $dept, $scope = 'stock_transfer') {
+        $col = ($scope === 'material') ? 'last_dept_material' : 'last_dept';
+        $uid = strtolower(trim((string)$userId));
+        $val = trim((string)$dept);
+        if ($uid !== '' && $koneksi) {
+            ceisa_ensure_user_dept_pref_columns($koneksi);
+            $stmt = $koneksi->prepare("UPDATE bc_ceisa_login SET `{$col}` = ?, updated_at = NOW() WHERE LOWER(user_id) = ?");
+            if ($stmt) {
+                $stmt->bind_param("ss", $val, $uid);
+                $stmt->execute();
+                $stmt->close();
+            }
+        }
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            $_SESSION['last_dept_' . $scope] = $val;
+        }
+        if (!headers_sent()) {
+            $cookieKey = 'ceisa_last_dept_' . $scope . '_' . ($uid ?: 'guest');
+            @setcookie($cookieKey, $val, time() + (365 * 86400 * 5), '/');
+        }
     }
 }

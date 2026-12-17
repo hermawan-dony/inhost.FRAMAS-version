@@ -153,9 +153,10 @@ if ($action === 'list') {
             }
 
             if ($isMultiPlantNpwp || in_array($realCmpId, ['FRM-1', 'FRM-2', 'FRM-3', 'PDPLB'])) {
-                // Khusus Framas (Entitas Multi-Plant CEISA dengan 1 NPWP Tunggal):
-                // Seluruh data pabean dari seluruh plant (FRM-1, FRM-2, FRM-3, PDPLB) disatukan menjadi 1 DATA UTUH
-                $where[] = "(a.cmp_id IN ('FRM-1', 'FRM-2', 'FRM-3', 'PDPLB') OR a.idPerusahaan LIKE '%010816064431000%')";
+                // Khusus Framas (Single NPWP & Single Database CEISA 4.0):
+                // Tidak memfilter cmp_id per plant agar FRM-1, FRM-2, FRM-3, dan PDPLB menampilkan data dokumen CEISA yang sama
+                $npwpMatch = !empty($cmpNpwp) ? $cmpNpwp : '010816064431000';
+                $where[] = "(a.cmp_id IN ('FRM-1', 'FRM-2', 'FRM-3', 'PDPLB') OR a.cmp_id = '' OR a.cmp_id IS NULL OR a.idPerusahaan LIKE '%{$npwpMatch}%')";
             } else {
                 $cmpList = array_unique(array_filter([$cleanCmp, $realCmpId, $cmpNpwp]));
                 $escapedCmpList = "'" . implode("','", array_map([$koneksi, 'real_escape_string'], $cmpList)) . "'";
@@ -184,9 +185,9 @@ if ($action === 'list') {
     }
 
     if ($filter_stat === 'posted') {
-        $where[] = "(LOWER(a.namaProses) LIKE '%selesai%' OR posted.jml > 0)";
+        $where[] = "(LOWER(a.namaProses) LIKE '%selesai%' OR EXISTS(SELECT 1 FROM bc_ceisa_aju_posted p WHERE p.nomor_aju = a.nomorAju))";
     } elseif ($filter_stat === 'unposted') {
-        $where[] = "(LOWER(a.namaProses) NOT LIKE '%selesai%' AND (posted.jml IS NULL OR posted.jml = 0))";
+        $where[] = "(LOWER(a.namaProses) NOT LIKE '%selesai%' AND NOT EXISTS(SELECT 1 FROM bc_ceisa_aju_posted p WHERE p.nomor_aju = a.nomorAju))";
     } elseif ($filter_stat === 'not_h2h') {
         $where[] = "NOT EXISTS(SELECT 1 FROM bc_ceisa_header staging WHERE staging.nomor_aju = a.nomorAju)";
     } elseif ($filter_stat === 'not_inv') {
@@ -197,170 +198,176 @@ if ($action === 'list') {
         $where[] = "(a.nomorAju LIKE '%$s%' OR a.nomorDaftar LIKE '%$s%' OR a.namaPerusahaan LIKE '%$s%' OR a.namaEntitas LIKE '%$s%' OR a.namaRespon LIKE '%$s%' OR a.nomorRespon LIKE '%$s%')";
     }
 
-    $whereSql = !empty($where) ? 'WHERE ' . implode(' AND ', $where) : '';
+        $whereSql = !empty($where) ? 'WHERE ' . implode(' AND ', $where) : '';
 
-    $sql = "SELECT
-        COALESCE(NULLIF(a.idHeader, ''), '') AS id_header,
-        COALESCE(NULLIF(a.kodeProses, ''), '') AS kode_proses,
-        a.kodeDokumen AS bc,
-        a.kodeDokumen AS kode_dokumen,
-        a.nomorAju AS nomor_aju,
-        COALESCE(NULLIF(a.nomorDaftar, ''), '-') AS nomor_daftar,
-        IFNULL(DATE_FORMAT(a.tanggalDaftar, '%Y-%m-%d'), '') AS tanggal_daftar,
-        COALESCE(NULLIF(a.namaEntitas, ''), NULLIF(a.namaPerusahaan, ''), '-') AS bs,
-        COALESCE(NULLIF(a.kodeEntitas, ''), NULLIF(a.idPerusahaan, ''), '') AS id_bs,
-        'IDR' AS kode_valuta,
-        0 AS bruto,
-        a.asalData AS user_id,
-        a.asalData AS asal_data,
-        (CASE WHEN a.asalData = 'S' THEN 1 ELSE 0 END) AS is_h2h,
-        COALESCE(DATE_FORMAT(a.tanggalRespon, '%Y-%m-%d %H:%i:%s'), DATE_FORMAT(a.tanggalDaftar, '%Y-%m-%d'), '') AS upd_time,
-        IFNULL(DATE_FORMAT(a.tanggalDaftar, '%Y-%m-%d'), '') AS tanggal_pernyataan,
-        COALESCE(NULLIF(a.cmp_id, ''), cmp.cmp_id, '') AS cmp_id,
-        a.kodeKantor AS kode_kantor,
-        COALESCE(NULLIF(a.namaPerusahaan, ''), cmp.cmp_name, '') AS cmp_name,
-        COALESCE(NULLIF(a.idPerusahaan, ''), cmp.npwp, '') AS cmp_npwp,
-        COALESCE(jml_barang.jml, a.totalCount, 0) AS jml_barang,
-        CASE WHEN LOWER(a.namaProses) LIKE '%selesai%' OR posted.jml > 0 THEN 1 ELSE 0 END AS posted,
-        COALESCE(DATE_FORMAT(posted.waktu, '%Y-%m-%d %H:%i:%s'), DATE_FORMAT(a.tanggalRespon, '%Y-%m-%d %H:%i:%s'), '') AS posted_waktu,
-        COALESCE(NULLIF(sppb_tbl.nomorRespon, ''), NULLIF(resp_sppb.nomor_respon, ''), NULLIF(posted.sppb, ''), NULLIF(a.nomorRespon, ''), '') AS sppb,
-        COALESCE(NULLIF(sppb_tbl.pdf, ''), NULLIF(resp_sppb.pdf, ''), NULLIF(a.pdf, ''), '') AS pdf,
-        COALESCE(NULLIF(sppb_tbl.nomorRespon, ''), NULLIF(resp_sppb.nomor_respon, ''), '') AS sppb_nomor_respon,
-        IFNULL(DATE_FORMAT(COALESCE(sppb_tbl.tanggalRespon, resp_sppb.tanggal_respon), '%Y-%m-%d %H:%i:%s'), '') AS sppb_tanggal_respon,
-        COALESCE(NULLIF(sppb_tbl.pdf, ''), NULLIF(resp_sppb.pdf, ''), '') AS sppb_pdf,
-        COALESCE(NULLIF(a.namaProses, ''), '') AS namaProses,
-        COALESCE(NULLIF(a.namaRespon, ''), '') AS bcd_namaRespon,
-        COALESCE(NULLIF(a.nomorRespon, ''), '') AS bcd_nomorRespon,
-        IFNULL(DATE_FORMAT(a.tanggalRespon, '%Y-%m-%d %H:%i:%s'), '') AS bcd_tanggalRespon,
-        COALESCE(NULLIF(a.kodeJalur, ''), 'H') AS bcd_kodeJalur,
-        COALESCE(NULLIF(a.namaKantorPendek, ''), CONCAT('KPPBC ', a.kodeKantor)) AS bcd_namaKantorPendek,
-        COALESCE(NULLIF(a.namaPerusahaan, ''), '') AS bcd_namaPerusahaan,
-        COALESCE(NULLIF(a.idPerusahaan, ''), '') AS bcd_idPerusahaan,
-        COALESCE(NULLIF(cmp.id_user_ceisa, ''), '') AS id_user_ceisa,
-        COALESCE(cmp.IS_INV, $cmpIsInv, 1) AS is_inv,
-        (CASE WHEN EXISTS(SELECT 1 FROM bc_1ab2 it_inv WHERE it_inv.NOMOR_AJU = a.nomorAju) THEN 1 ELSE 0 END) AS in_it_inv,
-        (CASE WHEN EXISTS(SELECT 1 FROM bc_ceisa_header staging WHERE staging.nomor_aju = a.nomorAju) THEN 1 ELSE 0 END) AS in_staging,
-        COALESCE(cmp.show_unimported_h2h, 0) AS show_unimported_h2h,
-        COALESCE(DATE_FORMAT(a.tanggalRespon, '%Y-%m-%d %H:%i:%s'), DATE_FORMAT(COALESCE(sppb_tbl.tanggalRespon, resp_sppb.tanggal_respon), '%Y-%m-%d %H:%i:%s'), DATE_FORMAT(posted.waktu, '%Y-%m-%d %H:%i:%s'), DATE_FORMAT(a.tanggalDaftar, '%Y-%m-%d 00:00:00'), '') AS effective_tanggal_respon
+    $loadAll = (isset($_GET['load_all']) && $_GET['load_all'] === '1');
+    $hasSearchOrFilter = !empty($search) || !empty($filter_bc) || !empty($filter_stat);
+    $limitSql = (!$loadAll && !$hasSearchOrFilter) ? 'LIMIT 500' : ($loadAll ? '' : 'LIMIT 2000');
+
+    $sqlBase = "SELECT
+        a.cmp_id, a.idHeader, a.nomorAju, a.nomorDaftar,
+        DATE_FORMAT(a.tanggalDaftar, '%Y-%m-%d') AS tanggalDaftarFmt,
+        a.kodeDokumen, a.kodeKantor, a.namaKantorPendek, a.namaEntitas,
+        a.kodeProses, a.kodeEntitas, a.namaProses, a.idPerusahaan, a.namaPerusahaan,
+        a.kodeJalur, a.totalCount, a.namaRespon, a.nomorRespon,
+        IFNULL(DATE_FORMAT(a.tanggalRespon, '%Y-%m-%d %H:%i:%s'), '') AS tanggalResponFmt,
+        a.pdf, a.asalData
     FROM bc_ceisa_data a
-    LEFT JOIN bc_ceisa_company cmp ON a.cmp_id = cmp.cmp_id
-
-    LEFT JOIN (
-        SELECT nomorAju, MIN(nomorRespon) AS nomorRespon, MAX(tanggalRespon) AS tanggalRespon, MAX(pdf) AS pdf
-        FROM bc_ceisa_sppb
-        GROUP BY nomorAju
-    ) sppb_tbl ON a.nomorAju = sppb_tbl.nomorAju
-    LEFT JOIN (
-        SELECT nomor_aju, MIN(nomor_respon) AS nomor_respon, MAX(tanggal_respon) AS tanggal_respon, MAX(pdf) AS pdf
-        FROM bc_ceisa_respons
-        WHERE pdf IS NOT NULL AND pdf != '' AND (keterangan LIKE '%SPPB%' OR kode_respon LIKE '%03%' OR kode_respon = '860')
-        GROUP BY nomor_aju
-    ) resp_sppb ON a.nomorAju = resp_sppb.nomor_aju
-    LEFT JOIN (
-        SELECT nomor_aju, COUNT(1) AS jml
-        FROM bc_ceisa_barang
-        GROUP BY nomor_aju
-    ) jml_barang ON a.nomorAju = jml_barang.nomor_aju
-    LEFT JOIN (
-        SELECT nomor_aju, COUNT(1) AS jml, MAX(waktu) AS waktu, MAX(sppb) AS sppb
-        FROM bc_ceisa_aju_posted
-        GROUP BY nomor_aju
-    ) posted ON a.nomorAju = posted.nomor_aju
     $whereSql
-    ORDER BY effective_tanggal_respon DESC, a.nomorAju DESC";
-
-    // Pastikan tabel bc_ceisa_sppb sudah ada agar tidak pernah throw 'Table doesn't exist'
-    try {
-        $chkSppb = $koneksi->query("SHOW TABLES LIKE 'bc_ceisa_sppb'");
-        if (!$chkSppb || $chkSppb->num_rows === 0) {
-            $koneksi->query("CREATE TABLE IF NOT EXISTS bc_ceisa_sppb (
-              cmp_id VARCHAR(30) NOT NULL DEFAULT '',
-              nomorAju VARCHAR(40) NOT NULL,
-              nomorDaftar VARCHAR(255) DEFAULT NULL,
-              tanggalDaftar DATE DEFAULT NULL,
-              kodeDokumen VARCHAR(255) DEFAULT NULL,
-              namaDokumen VARCHAR(255) DEFAULT NULL,
-              kodeKantor VARCHAR(255) DEFAULT NULL,
-              namaKantorPendek VARCHAR(255) DEFAULT NULL,
-              namaEntitas VARCHAR(255) DEFAULT NULL,
-              kodeProses VARCHAR(255) DEFAULT NULL,
-              kodeEntitas VARCHAR(255) DEFAULT NULL,
-              namaProses VARCHAR(255) DEFAULT NULL,
-              idPerusahaan VARCHAR(255) DEFAULT NULL,
-              namaPerusahaan VARCHAR(255) DEFAULT NULL,
-              idPpjk VARCHAR(255) DEFAULT NULL,
-              nipPfpd VARCHAR(255) DEFAULT NULL,
-              nipPfpb VARCHAR(255) DEFAULT NULL,
-              nipAp VARCHAR(255) DEFAULT NULL,
-              kodeJalur VARCHAR(255) DEFAULT NULL,
-              idRespon VARCHAR(255) DEFAULT NULL,
-              namaRespon VARCHAR(255) DEFAULT 'SPPB',
-              nomorRespon VARCHAR(255) DEFAULT NULL,
-              tanggalRespon DATETIME DEFAULT NULL,
-              pdf TEXT,
-              created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-              upd_time DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-              PRIMARY KEY (cmp_id, nomorAju),
-              KEY idx_nomor_aju (nomorAju)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
-        }
-    } catch (\Throwable $eIgn) {}
+    ORDER BY a.tanggalDaftar DESC, a.nomorAju DESC
+    $limitSql";
 
     try {
-        $res = $koneksi->query($sql);
-        $data = [];
-        if ($res) {
-            while ($row = $res->fetch_assoc()) {
-                $data[] = $row;
-            }
-        }
-        echo json_encode(['status' => 'OK', 'count' => count($data), 'data' => $data]);
-    } catch (\Throwable $e) {
-        if (stripos($e->getMessage(), 'bc_ceisa_sppb') !== false && stripos($e->getMessage(), "doesn't exist") !== false) {
-            try {
-                $koneksi->query("CREATE TABLE IF NOT EXISTS bc_ceisa_sppb (
-                  cmp_id VARCHAR(30) NOT NULL DEFAULT '',
-                  nomorAju VARCHAR(40) NOT NULL,
-                  nomorDaftar VARCHAR(255) DEFAULT NULL,
-                  tanggalDaftar DATE DEFAULT NULL,
-                  kodeDokumen VARCHAR(255) DEFAULT NULL,
-                  namaDokumen VARCHAR(255) DEFAULT NULL,
-                  kodeKantor VARCHAR(255) DEFAULT NULL,
-                  namaKantorPendek VARCHAR(255) DEFAULT NULL,
-                  namaEntitas VARCHAR(255) DEFAULT NULL,
-                  kodeProses VARCHAR(255) DEFAULT NULL,
-                  kodeEntitas VARCHAR(255) DEFAULT NULL,
-                  namaProses VARCHAR(255) DEFAULT NULL,
-                  idPerusahaan VARCHAR(255) DEFAULT NULL,
-                  namaPerusahaan VARCHAR(255) DEFAULT NULL,
-                  idPpjk VARCHAR(255) DEFAULT NULL,
-                  nipPfpd VARCHAR(255) DEFAULT NULL,
-                  nipPfpb VARCHAR(255) DEFAULT NULL,
-                  nipAp VARCHAR(255) DEFAULT NULL,
-                  kodeJalur VARCHAR(255) DEFAULT NULL,
-                  idRespon VARCHAR(255) DEFAULT NULL,
-                  namaRespon VARCHAR(255) DEFAULT 'SPPB',
-                  nomorRespon VARCHAR(255) DEFAULT NULL,
-                  tanggalRespon DATETIME DEFAULT NULL,
-                  pdf TEXT,
-                  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                  upd_time DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-                  PRIMARY KEY (cmp_id, nomorAju),
-                  KEY idx_nomor_aju (nomorAju)
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
-                $res = $koneksi->query($sql);
-                $data = [];
-                if ($res) {
-                    while ($row = $res->fetch_assoc()) {
-                        $data[] = $row;
-                    }
+        $baseRes = $koneksi->query($sqlBase);
+        $baseRows = [];
+        $ajus = [];
+        if ($baseRes) {
+            while ($r = $baseRes->fetch_assoc()) {
+                $baseRows[] = $r;
+                if (!empty($r['nomorAju'])) {
+                    $ajus[$r['nomorAju']] = true;
                 }
-                echo json_encode(['status' => 'OK', 'count' => count($data), 'data' => $data]);
-                exit;
-            } catch (\Throwable $e2) {
-                // proceed to standard error output
             }
         }
+
+        if (empty($baseRows)) {
+            echo json_encode(['status' => 'OK', 'count' => 0, 'is_limited' => (!empty($limitSql)), 'limit' => 500, 'data' => []]);
+            exit;
+        }
+
+        // Load company cache once
+        $compMap = [];
+        $resCompMap = @$koneksi->query("SELECT cmp_id, cmp_name, npwp, id_user_ceisa, IFNULL(IS_INV, 1) AS IS_INV, IFNULL(show_unimported_h2h, 0) AS show_unimported_h2h FROM bc_ceisa_company");
+        if ($resCompMap) {
+            while ($rc = $resCompMap->fetch_assoc()) {
+                $compMap[$rc['cmp_id']] = $rc;
+            }
+        }
+
+        $ajuKeys = array_keys($ajus);
+        $useBatchIn = (count($ajuKeys) <= 2000);
+
+        $sppbMap    = [];
+        $respMap    = [];
+        $postedMap  = [];
+        $itInvSet   = [];
+        $stagingSet = [];
+
+        if ($useBatchIn) {
+            foreach (array_chunk($ajuKeys, 500) as $chunk) {
+                $inList = "'" . implode("','", array_map([$koneksi, 'real_escape_string'], $chunk)) . "'";
+
+                try {
+                    $qs = $koneksi->query("SELECT nomorAju, MIN(nomorRespon) AS nr, MAX(DATE_FORMAT(tanggalRespon,'%Y-%m-%d %H:%i:%s')) AS tr, MAX(pdf) AS pdf FROM bc_ceisa_sppb WHERE nomorAju IN ($inList) GROUP BY nomorAju");
+                    if ($qs) while ($rs = $qs->fetch_assoc()) $sppbMap[$rs['nomorAju']] = $rs;
+                } catch (\Throwable $eSppb) {}
+
+                $qr = @$koneksi->query("SELECT nomor_aju, MIN(nomor_respon) AS nr, MAX(DATE_FORMAT(tanggal_respon,'%Y-%m-%d %H:%i:%s')) AS tr, MAX(pdf) AS pdf FROM bc_ceisa_respons WHERE nomor_aju IN ($inList) AND pdf IS NOT NULL AND pdf != '' AND (keterangan LIKE '%SPPB%' OR kode_respon LIKE '%03%' OR kode_respon = '860') GROUP BY nomor_aju");
+                if ($qr) while ($rr = $qr->fetch_assoc()) $respMap[$rr['nomor_aju']] = $rr;
+
+                $qp = @$koneksi->query("SELECT nomor_aju, COUNT(1) AS jml, MAX(DATE_FORMAT(waktu,'%Y-%m-%d %H:%i:%s')) AS w, MAX(sppb) AS sp FROM bc_ceisa_aju_posted WHERE nomor_aju IN ($inList) GROUP BY nomor_aju");
+                if ($qp) while ($rp = $qp->fetch_assoc()) $postedMap[$rp['nomor_aju']] = $rp;
+
+                $qi = @$koneksi->query("SELECT DISTINCT NOMOR_AJU FROM bc_1ab2 WHERE NOMOR_AJU IN ($inList)");
+                if ($qi) while ($ri = $qi->fetch_row()) $itInvSet[$ri[0]] = true;
+
+                $qh = @$koneksi->query("SELECT DISTINCT nomor_aju FROM bc_ceisa_header WHERE nomor_aju IN ($inList)");
+                if ($qh) while ($rh = $qh->fetch_row()) $stagingSet[$rh[0]] = true;
+            }
+        } else {
+            try {
+                $qs = $koneksi->query("SELECT nomorAju, MIN(nomorRespon) AS nr, MAX(DATE_FORMAT(tanggalRespon,'%Y-%m-%d %H:%i:%s')) AS tr, MAX(pdf) AS pdf FROM bc_ceisa_sppb GROUP BY nomorAju");
+                if ($qs) while ($rs = $qs->fetch_assoc()) $sppbMap[$rs['nomorAju']] = $rs;
+            } catch (\Throwable $eSppb) {}
+
+            $qr = @$koneksi->query("SELECT nomor_aju, MIN(nomor_respon) AS nr, MAX(DATE_FORMAT(tanggal_respon,'%Y-%m-%d %H:%i:%s')) AS tr, MAX(pdf) AS pdf FROM bc_ceisa_respons WHERE pdf IS NOT NULL AND pdf != '' AND (keterangan LIKE '%SPPB%' OR kode_respon LIKE '%03%' OR kode_respon = '860') GROUP BY nomor_aju");
+            if ($qr) while ($rr = $qr->fetch_assoc()) $respMap[$rr['nomor_aju']] = $rr;
+
+            $qp = @$koneksi->query("SELECT nomor_aju, COUNT(1) AS jml, MAX(DATE_FORMAT(waktu,'%Y-%m-%d %H:%i:%s')) AS w, MAX(sppb) AS sp FROM bc_ceisa_aju_posted GROUP BY nomor_aju");
+            if ($qp) while ($rp = $qp->fetch_assoc()) $postedMap[$rp['nomor_aju']] = $rp;
+
+            $qi = @$koneksi->query("SELECT DISTINCT NOMOR_AJU FROM bc_1ab2 WHERE NOMOR_AJU IS NOT NULL AND NOMOR_AJU != ''");
+            if ($qi) while ($ri = $qi->fetch_row()) $itInvSet[$ri[0]] = true;
+
+            $qh = @$koneksi->query("SELECT DISTINCT nomor_aju FROM bc_ceisa_header WHERE nomor_aju IS NOT NULL AND nomor_aju != ''");
+            if ($qh) while ($rh = $qh->fetch_row()) $stagingSet[$rh[0]] = true;
+        }
+
+        $data = [];
+        foreach ($baseRows as $a) {
+            $aju  = $a['nomorAju'];
+            $cmpK = $a['cmp_id'] ?? '';
+            $cmp  = $compMap[$cmpK] ?? null;
+            $sppb = $sppbMap[$aju] ?? null;
+            $resp = $respMap[$aju] ?? null;
+            $post = $postedMap[$aju] ?? null;
+
+            $tglDaftar = $a['tanggalDaftarFmt'] ?? '';
+            $bcdTglRes = $a['tanggalResponFmt'] ?? '';
+            $sppbNoRes = ($sppb && !empty($sppb['nr'])) ? $sppb['nr'] : (($resp && !empty($resp['nr'])) ? $resp['nr'] : '');
+            $sppbTgl   = ($sppb && !empty($sppb['tr'])) ? $sppb['tr'] : (($resp && !empty($resp['tr'])) ? $resp['tr'] : '');
+            $sppbPdf   = ($sppb && !empty($sppb['pdf'])) ? $sppb['pdf'] : (($resp && !empty($resp['pdf'])) ? $resp['pdf'] : '');
+            $postWkt   = ($post && !empty($post['w'])) ? $post['w'] : '';
+            $postSppb  = ($post && !empty($post['sp'])) ? $post['sp'] : '';
+            $postJml   = ($post && !empty($post['jml'])) ? (int)$post['jml'] : 0;
+
+            $namaProses = $a['namaProses'] ?? '';
+            $isPosted   = (stripos($namaProses, 'selesai') !== false || $postJml > 0) ? 1 : 0;
+
+            $effTgl = $bcdTglRes ?: ($sppbTgl ?: ($postWkt ?: ($tglDaftar !== '' ? ($tglDaftar . ' 00:00:00') : '')));
+            $sppbBest = $sppbNoRes ?: ($postSppb ?: ($a['nomorRespon'] ?? ''));
+            $pdfBest  = $sppbPdf ?: ($a['pdf'] ?? '');
+
+            $data[] = [
+                'id_header'                => $a['idHeader'] ?? '',
+                'kode_proses'              => $a['kodeProses'] ?? '',
+                'bc'                       => $a['kodeDokumen'] ?? '',
+                'kode_dokumen'             => $a['kodeDokumen'] ?? '',
+                'nomor_aju'                => $aju,
+                'nomor_daftar'             => !empty($a['nomorDaftar']) ? $a['nomorDaftar'] : '-',
+                'tanggal_daftar'           => $tglDaftar,
+                'bs'                       => !empty($a['namaEntitas']) ? $a['namaEntitas'] : (!empty($a['namaPerusahaan']) ? $a['namaPerusahaan'] : '-'),
+                'id_bs'                    => !empty($a['kodeEntitas']) ? $a['kodeEntitas'] : ($a['idPerusahaan'] ?? ''),
+                'user_id'                  => $a['asalData'] ?? '',
+                'asal_data'                => $a['asalData'] ?? '',
+                'is_h2h'                   => (($a['asalData'] ?? '') === 'S') ? 1 : 0,
+                'upd_time'                 => $bcdTglRes ?: $tglDaftar,
+                'tanggal_pernyataan'       => $tglDaftar,
+                'cmp_id'                   => $cmpK !== '' ? $cmpK : ($cmp['cmp_id'] ?? ''),
+                'kode_kantor'              => $a['kodeKantor'] ?? '',
+                'cmp_name'                 => !empty($a['namaPerusahaan']) ? $a['namaPerusahaan'] : ($cmp['cmp_name'] ?? ''),
+                'cmp_npwp'                 => !empty($a['idPerusahaan']) ? $a['idPerusahaan'] : ($cmp['npwp'] ?? ''),
+                'jml_barang'               => (int)($a['totalCount'] ?? 0),
+                'posted'                   => $isPosted,
+                'posted_waktu'             => $postWkt ?: $bcdTglRes,
+                'sppb'                     => $sppbBest,
+                'pdf'                      => $pdfBest,
+                'sppb_nomor_respon'        => $sppbNoRes,
+                'sppb_tanggal_respon'      => $sppbTgl,
+                'sppb_pdf'                 => $sppbPdf,
+                'namaProses'               => $namaProses,
+                'bcd_namaRespon'           => $a['namaRespon'] ?? '',
+                'bcd_nomorRespon'          => $a['nomorRespon'] ?? '',
+                'bcd_tanggalRespon'        => $bcdTglRes,
+                'bcd_kodeJalur'            => !empty($a['kodeJalur']) ? $a['kodeJalur'] : 'H',
+                'bcd_namaKantorPendek'     => !empty($a['namaKantorPendek']) ? $a['namaKantorPendek'] : ('KPPBC ' . ($a['kodeKantor'] ?? '')),
+                'id_user_ceisa'            => $cmp['id_user_ceisa'] ?? '',
+                'is_inv'                   => isset($cmp['IS_INV']) ? (int)$cmp['IS_INV'] : $cmpIsInv,
+                'in_it_inv'                => isset($itInvSet[$aju]) ? 1 : 0,
+                'in_staging'               => isset($stagingSet[$aju]) ? 1 : 0,
+                'show_unimported_h2h'      => isset($cmp['show_unimported_h2h']) ? (int)$cmp['show_unimported_h2h'] : 0,
+                'effective_tanggal_respon' => $effTgl
+            ];
+        }
+        unset($baseRows, $ajus, $ajuKeys, $sppbMap, $respMap, $postedMap, $itInvSet, $stagingSet);
+
+        usort($data, function($x, $y) {
+            $c = strcmp($y['effective_tanggal_respon'], $x['effective_tanggal_respon']);
+            return ($c !== 0) ? $c : strcmp($y['nomor_aju'], $x['nomor_aju']);
+        });
+
+        echo json_encode(['status' => 'OK', 'count' => count($data), 'is_limited' => (!empty($limitSql)), 'limit' => 500, 'data' => $data]);
+    } catch (\Throwable $e) {
         error_log("daftar_dokumen.php action=list error: " . $e->getMessage());
         echo json_encode(['status' => 'ERROR', 'message' => $e->getMessage(), 'data' => []]);
     }
@@ -965,7 +972,7 @@ if ($action === 'import_to_h2h') {
                 echo json_encode([
                     'status'    => 'OK',
                     'nomor_aju' => $cleanAju,
-                    'cmp_id'    => $targetCmp,
+                    'cmp_id'    => $importResult['cmp_id'] ?? $targetCmp,
                     'source'    => 'LNSW_JSON',
                     'message'   => "Dokumen {$cleanAju} berhasil diimpor dari API LNSW ke Staging Host to Host!",
                     'details'   => $importResult
@@ -1005,7 +1012,7 @@ if ($action === 'import_to_h2h') {
             echo json_encode([
                 'status'    => 'OK',
                 'nomor_aju' => $cleanAju,
-                'cmp_id'    => $targetCmp,
+                'cmp_id'    => $result['cmp_id'] ?? $targetCmp,
                 'source'    => 'OFFICIAL_EXCEL',
                 'message'   => "Dokumen {$cleanAju} berhasil diimpor dari Berkas Excel Resmi CEISA 4.0 ke Staging Host to Host!",
                 'details'   => $result
@@ -1026,7 +1033,7 @@ if ($action === 'import_to_h2h') {
                 echo json_encode([
                     'status'    => 'OK',
                     'nomor_aju' => $cleanAju,
-                    'cmp_id'    => $targetCmp,
+                    'cmp_id'    => $importResult['cmp_id'] ?? $targetCmp,
                     'source'    => 'LNSW_JSON',
                     'message'   => "Dokumen {$cleanAju} berhasil diimpor dari API LNSW ke Staging Host to Host!",
                     'details'   => $importResult
@@ -2689,6 +2696,10 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
     </style>
 </head>
 <body data-theme="<?= htmlspecialchars($themeParam) ?>">
+    <svg style="display:none;" aria-hidden="true">
+        <symbol id="ico-pdf" viewBox="64 64 896 896"><path d="M532 224h260c4.4 0 8 3.6 8 8v632c0 4.4-3.6 8-8 8H232c-4.4 0-8-3.6-8-8V160c0-4.4 3.6-8 8-8h300v72zm-72 328h-32c-4.4 0-8 3.6-8 8v160c0 4.4 3.6 8 8 8h32c22.1 0 40-17.9 40-40v-96c0-22.1-17.9-40-40-40zm-144 0h-32c-4.4 0-8 3.6-8 8v160c0 4.4 3.6 8 8 8h32c22.1 0 40-17.9 40-40v-96c0-22.1-17.9-40-40-40zm320 0h-88c-4.4 0-8 3.6-8 8v160c0 4.4 3.6 8 8 8h32c4.4 0 8-3.6 8-8v-48h48c4.4 0 8-3.6 8-8v-32c0-4.4-3.6-8-8-8h-48v-32h48c4.4 0 8-3.6 8-8v-32c0-4.4-3.6-8-8-8z"></path></symbol>
+        <symbol id="ico-xcircle" viewBox="64 64 896 896"><path d="M512 64C264.6 64 64 264.6 64 512s200.6 448 448 448 448-200.6 448-448S759.4 64 512 64zm165.4 618.2l-66-.3L512 563.1l-99.3 118.8-66 .3c-4.4 0-8-3.6-8-8 0-2.1.8-4.1 2.3-5.6l120-143.7-120.1-143.8a8 8 0 0 1-2.2-5.7c0-4.4 3.6-8 8-8l66 .3L512 485.9l99.4-118.8 66-.3c4.4 0 8 3.6 8 8 0 2.1-.8 4.2-2.3 5.7L563.1 524.3l120.1 143.7c1.5 1.5 2.2 3.5 2.2 5.6 0 4.4-3.6 8.4-8 8.4z"></path></symbol>
+    </svg>
 
     <!-- MAIN CONTAINER CARD (.ant-card .ant-card-bordered) -->
     <div class="ant-card ant-card-bordered">
@@ -2717,6 +2728,12 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
                         <path d="M888 792H200V168c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v688c0 4.4 3.6 8 8 8h752c4.4 0 8-3.6 8-8v-56c0-4.4-3.6-8-8-8zM304 672h56c4.4 0 8-3.6 8-8V472c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v192c0 4.4 3.6 8 8 8zm160 0h56c4.4 0 8-3.6 8-8V328c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v336c0 4.4 3.6 8 8 8zm160 0h56c4.4 0 8-3.6 8-8V552c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v112c0 4.4 3.6 8 8 8zm160 0h56c4.4 0 8-3.6 8-8V384c0-4.4-3.6-8-8-8h-56c-4.4 0-8 3.6-8 8v280c0 4.4 3.6 8 8 8z"></path>
                     </svg>
                     <span>Rekap Dokumen</span>
+                </button>
+
+                <!-- Dashboard Persentase H2H Bulanan -->
+                <button type="button" class="ant-btn" onclick="openH2hPercentageDashboard()" title="Buka Dashboard Persentase Host to Host (H2H) Tiap Bulan" style="border-color:#91caff; color:#0958d9; background:#e6f4ff; font-weight:600;">
+                    <span style="font-size:11px;">📈</span>
+                    <span>% H2H Bulanan</span>
                 </button>
 
                 <!-- Filter -->
@@ -3504,7 +3521,7 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
         });
 
         const urlParams = new URLSearchParams(window.location.search);
-        const initialCmp = urlParams.get('cmp_id');
+        let initialCmp = urlParams.get('cmp_id');
         if (initialCmp) {
             const cmpSelect = document.getElementById('filterCmp');
             if (cmpSelect) cmpSelect.value = initialCmp;
@@ -3656,7 +3673,8 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
             searchTimer = setTimeout(loadList, 300);
         }
 
-        async function loadList(isSilent = false) {
+        let activeListAbort = null;
+        async function loadList(isSilent = false, loadAll = false) {
             const cmpSelect = document.getElementById('filterCmp');
             const cmp = cmpSelect ? cmpSelect.value : (initialCmp || '<?= htmlspecialchars($sessionCmpId) ?>');
             const bc = document.getElementById('filterBc')?.value || '';
@@ -3672,16 +3690,26 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
                 } catch(e) {}
             }
 
+            if (activeListAbort) {
+                try { activeListAbort.abort(); } catch (e) {}
+            }
+            activeListAbort = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+            const myAbort = activeListAbort;
+
             const tbody = document.getElementById('ajuTableBody');
             if (!isSilent) {
                 tbody.innerHTML = `<tr><td colspan="13" style="text-align:center; padding:24px; color:#8c8c8c;"><span class="spinner"></span> Memuat data dokumen...</td></tr>`;
             }
 
             try {
-                const res = await fetch(`daftar_dokumen.php?action=list&cmp_id=${encodeURIComponent(cmp)}&bc=${encodeURIComponent(bc)}&status=${encodeURIComponent(status)}&q=${encodeURIComponent(q)}`);
+                const loadAllParam = loadAll ? '&load_all=1' : '';
+                const fetchOpts = myAbort ? { signal: myAbort.signal } : {};
+                const res = await fetch(`daftar_dokumen.php?action=list&cmp_id=${encodeURIComponent(cmp)}&bc=${encodeURIComponent(bc)}&status=${encodeURIComponent(status)}&q=${encodeURIComponent(q)}${loadAllParam}`, fetchOpts);
                 const json = await res.json();
+                if (myAbort && myAbort.signal.aborted) return;
                 if (json.status === 'OK') {
                     ajuData = json.data;
+                    window.isDataLimited = !!json.is_limited;
                     filterClientTable();
                 } else if (!isSilent) {
                     tbody.innerHTML = `<tr><td colspan="13" style="text-align:center; color:#f5222d; padding:24px;">
@@ -3691,6 +3719,7 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
                     </td></tr>`;
                 }
             } catch (err) {
+                if (err && err.name === 'AbortError') return;
                 if (!isSilent) {
                     tbody.innerHTML = `<tr><td colspan="13" style="text-align:center; color:#f5222d; padding:24px;">
                         <div style="font-weight:600; margin-bottom:4px;">Gagal mengambil data dari server</div>
@@ -3835,7 +3864,7 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
 
         let currentPage = 1;
         const savedPageSize = parseInt(localStorage.getItem('ceisa_dokumen_pagesize') || '50', 10);
-        let pageSize = (savedPageSize === -1 || savedPageSize > 0) ? savedPageSize : 50;
+        let pageSize = (savedPageSize > 0 && savedPageSize <= 1000) ? savedPageSize : 50;
         let filterDebounceTimer = null;
 
         function debouncedFilter() {
@@ -3854,9 +3883,13 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
             renderTable();
         }
 
+        function getEffectivePageSize(total) {
+            return (pageSize >= 999999 && total > 500) ? 500 : pageSize;
+        }
+
         function goToPage(page) {
             const total = filteredData ? filteredData.length : 0;
-            const totalPages = Math.ceil(total / pageSize) || 1;
+            const totalPages = Math.ceil(total / getEffectivePageSize(total)) || 1;
             if (page < 1 || page > totalPages) return;
             currentPage = page;
             renderTable();
@@ -4144,9 +4177,11 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
                 }
 
                 if (valA === valB) {
-                    return (b.nomor_aju || '').localeCompare(a.nomor_aju || '');
+                    const ajuA = a.nomor_aju || '';
+                    const ajuB = b.nomor_aju || '';
+                    return ajuB < ajuA ? -1 : (ajuB > ajuA ? 1 : 0);
                 }
-                const cmp = valA.localeCompare(valB);
+                const cmp = valA < valB ? -1 : 1;
                 return currentSortDir === 'desc' ? -cmp : cmp;
             });
 
@@ -4270,12 +4305,13 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
             }
 
             const total = filteredData.length;
-            const totalPages = Math.ceil(total / pageSize) || 1;
+            const effPageSize = getEffectivePageSize(total);
+            const totalPages = Math.ceil(total / effPageSize) || 1;
             if (currentPage > totalPages) currentPage = totalPages;
             if (currentPage < 1) currentPage = 1;
 
-            const startIdx = (currentPage - 1) * pageSize;
-            const endIdx = Math.min(startIdx + pageSize, total);
+            const startIdx = (currentPage - 1) * effPageSize;
+            const endIdx = Math.min(startIdx + effPageSize, total);
             const pageItems = filteredData.slice(startIdx, endIdx);
 
             let html = '';
@@ -4355,9 +4391,7 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
                     const pdfUrl = `/pdf.php?aju=${encodeURIComponent(r.nomor_aju)}&pdf=${encodeURIComponent(pdfFile)}&cmp_id=${encodeURIComponent(r.cmp_id || '')}&view=1`;
                     pdfHtml = `
                         <a href="${pdfUrl}" target="_blank" class="pdf-btn-badge" title="Klik untuk membuka dokumen PDF resmi (${escapeHtml(pdfFile)})">
-                            <svg viewBox="64 64 896 896" width="13" height="13" fill="#ff4d4f" style="vertical-align:-1px;">
-                                <path d="M532 224h260c4.4 0 8 3.6 8 8v632c0 4.4-3.6 8-8 8H232c-4.4 0-8-3.6-8-8V160c0-4.4 3.6-8 8-8h300v72zm-72 328h-32c-4.4 0-8 3.6-8 8v160c0 4.4 3.6 8 8 8h32c22.1 0 40-17.9 40-40v-96c0-22.1-17.9-40-40-40zm-144 0h-32c-4.4 0-8 3.6-8 8v160c0 4.4 3.6 8 8 8h32c22.1 0 40-17.9 40-40v-96c0-22.1-17.9-40-40-40zm320 0h-88c-4.4 0-8 3.6-8 8v160c0 4.4 3.6 8 8 8h32c4.4 0 8-3.6 8-8v-48h48c4.4 0 8-3.6 8-8v-32c0-4.4-3.6-8-8-8h-48v-32h48c4.4 0 8-3.6 8-8v-32c0-4.4-3.6-8-8-8z"></path>
-                            </svg>
+                            <svg width="13" height="13" fill="#ff4d4f" style="vertical-align:-1px;"><use href="#ico-pdf"></use></svg>
                             <span style="font-size:10px; font-weight:600; color:#cf1322; margin-left:2px;">PDF</span>
                         </a>
                     `;
@@ -4367,9 +4401,7 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
                 const excelUrl = `/download_ceisa_excel.php?nomor_aju=${encodeURIComponent(r.nomor_aju)}&cmp_id=${encodeURIComponent(r.cmp_id || '')}&kode_dokumen=${encodeURIComponent(r.bc || r.kode_dokumen || '')}`;
                 const excelHtml = `
                     <a href="${excelUrl}" target="_blank" class="excel-btn-badge" title="Unduh Berkas Excel (.xlsx) Resmi dari Portal CEISA 4.0 (${escapeHtml(r.nomor_aju)})">
-                        <svg viewBox="64 64 896 896" width="12" height="12" fill="#52c41a" style="vertical-align:-1px;">
-                            <path d="M532 224h260c4.4 0 8 3.6 8 8v632c0 4.4-3.6 8-8 8H232c-4.4 0-8-3.6-8-8V160c0-4.4 3.6-8 8-8h300v72zm-72 328h-32c-4.4 0-8 3.6-8 8v160c0 4.4 3.6 8 8 8h32c22.1 0 40-17.9 40-40v-96c0-22.1-17.9-40-40-40zm-144 0h-32c-4.4 0-8 3.6-8 8v160c0 4.4 3.6 8 8 8h32c22.1 0 40-17.9 40-40v-96c0-22.1-17.9-40-40-40zm320 0h-88c-4.4 0-8 3.6-8 8v160c0 4.4 3.6 8 8 8h32c4.4 0 8-3.6 8-8v-48h48c4.4 0 8-3.6 8-8v-32c0-4.4-3.6-8-8-8h-48v-32h48c4.4 0 8-3.6 8-8v-32c0-4.4-3.6-8-8-8z"></path>
-                        </svg>
+                        <svg width="12" height="12" fill="#52c41a" style="vertical-align:-1px;"><use href="#ico-pdf"></use></svg>
                         <span style="font-size:9.5px; font-weight:600; color:#389e0d; margin-left:2px;">XLSX</span>
                     </a>
                 `;
@@ -4381,9 +4413,7 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
                 if (isInv === 1 && !inItInv) {
                     itInvIconHtml = `
                         <span style="cursor:pointer; margin-left:6px; display:inline-flex; align-items:center; color:#ff4d4f;" title="Dokumen belum masuk IT Inventory (bc_1ab2)" onclick="openTrackingHistory('${r.nomor_aju}', '${r.cmp_id || ''}')">
-                            <svg viewBox="64 64 896 896" width="13" height="13" fill="currentColor">
-                                <path d="M512 64C264.6 64 64 264.6 64 512s200.6 448 448 448 448-200.6 448-448S759.4 64 512 64zm165.4 618.2l-66-.3L512 563.1l-99.3 118.8-66 .3c-4.4 0-8-3.6-8-8 0-2.1.8-4.1 2.3-5.6l120-143.7-120.1-143.8a8 8 0 0 1-2.2-5.7c0-4.4 3.6-8 8-8l66 .3L512 485.9l99.4-118.8 66-.3c4.4 0 8 3.6 8 8 0 2.1-.8 4.2-2.3 5.7L563.1 524.3l120.1 143.7c1.5 1.5 2.2 3.5 2.2 5.6 0 4.4-3.6 8.4-8 8.4z"></path>
-                            </svg>
+                            <svg width="13" height="13" fill="currentColor"><use href="#ico-xcircle"></use></svg>
                         </span>
                     `;
                 }
@@ -4486,11 +4516,15 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
                 return;
             }
 
-            const totalPages = Math.ceil(total / size) || 1;
-            const startItem = (page - 1) * size + 1;
-            const endItem = Math.min(page * size, total);
+            const effSize = getEffectivePageSize(total);
+            const totalPages = Math.ceil(total / effSize) || 1;
+            const startItem = (page - 1) * effSize + 1;
+            const endItem = Math.min(page * effSize, total);
 
             let html = `<li class="ant-pagination-total-text">Menampilkan ${startItem}-${endItem} dari ${total} item</li>`;
+            if (window.isDataLimited) {
+                html += `<li style="display:inline-flex; align-items:center; margin-left:8px;"><span style="font-size:11px; color:#d46b08; background:#fff7e6; border:1px solid #ffd591; padding:2px 8px; border-radius:10px; font-weight:500;">⚡ 500 Dokumen Terbaru (Mode Cepat) &bull; <a href="javascript:void(0)" onclick="loadList(false, true)" style="color:#1890ff; font-weight:600; text-decoration:underline;" title="Klik untuk memuat seluruh arsip dokumen">Muat Semua Data</a></span></li>`;
+            }
 
             // Prev button
             const prevDisabled = page <= 1 ? 'ant-pagination-disabled' : '';
@@ -4621,8 +4655,9 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
 
         function toggleSelectAllPage(masterCheckbox) {
             const isChecked = masterCheckbox.checked;
-            const startIdx = (currentPage - 1) * pageSize;
-            const endIdx = Math.min(startIdx + pageSize, filteredData.length);
+            const effPS = getEffectivePageSize(filteredData.length);
+            const startIdx = (currentPage - 1) * effPS;
+            const endIdx = Math.min(startIdx + effPS, filteredData.length);
             const pageItems = filteredData.slice(startIdx, endIdx);
 
             pageItems.forEach(r => {
@@ -6528,15 +6563,30 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
             });
         }
 
-        window.onload = function() {
+        function openH2hPercentageDashboard() {
+            if (window.parent && window.parent !== window && typeof window.parent.switchMainTab === 'function') {
+                window.parent.switchMainTab('dashboard_h2h');
+            } else {
+                const cmp = (typeof initialCmp !== 'undefined' && initialCmp) ? ('?cmp_id=' + encodeURIComponent(initialCmp)) : '';
+                window.open('dashboard_h2h.php' + cmp, '_blank');
+            }
+        }
+
+        // Global AJAX Switcher yang dipanggil oleh index.php saat user berganti plant
+        window.switchCompanyAjax = function(newCmpId) {
+            initialCmp = newCmpId;
+            const cmpSelect = document.getElementById('filterCmp');
+            if (cmpSelect) cmpSelect.value = newCmpId;
+            currentPage = 1;
+            loadList(false);
+        };
+
+        document.addEventListener('DOMContentLoaded', function() {
             initRekapNotInvDraggable();
             initRekapNotH2HDraggable();
             loadList();
-            // Otomatis sinkronisasi latar belakang saat halaman dibuka (progress tidak terlihat)
-            setTimeout(() => {
-                triggerSilentCeisaSync(false);
-            }, 300);
-        };
+            // Sinkronisasi otomatis ke CEISA di-skip saat muat halaman agar navigasi instan & tidak delay
+        });
     </script>
     <div id="google_translate_element" style="display:none;"></div>
     <script type="text/javascript">
@@ -6550,7 +6600,7 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
             } catch(e) {}
         }
     </script>
-    <script type="text/javascript" src="//translate.google.com/translate_a/element.js?cb=googleTranslateElementInit"></script>
+    <script type="text/javascript" async src="//translate.google.com/translate_a/element.js?cb=googleTranslateElementInit"></script>
 </body>
 </html>
 

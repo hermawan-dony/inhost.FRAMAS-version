@@ -137,9 +137,8 @@
                 let startX, startW;
 
                 const onMouseMove = (e) => {
-                    const newW = Math.max(30, startW + (e.pageX - startX));
-                    th.style.width = newW + 'px';
-                    th.style.minWidth = newW + 'px';
+                    const newW = Math.max(0, startW + (e.pageX - startX));
+                    this.applyColumnWidth(idx, newW);
                     resizer.classList.add('ant-grid-resizing');
                 };
 
@@ -158,9 +157,85 @@
                     document.addEventListener('mousemove', onMouseMove);
                     document.addEventListener('mouseup', onMouseUp);
                 });
+
+                resizer.addEventListener('dblclick', (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    this.resetColumnWidth(idx);
+                });
             });
 
             this.restoreColumnWidths();
+        }
+
+        applyColumnWidth(idx, width) {
+            const ths = this.getHeaders();
+            const th = ths[idx];
+            if (!th) return;
+            const w = Math.max(0, parseInt(width, 10));
+            th.style.width = w + 'px';
+            th.style.minWidth = w + 'px';
+            th.style.maxWidth = w + 'px';
+            this.rebuildColumnStyles();
+        }
+
+        resetColumnWidth(idx) {
+            const ths = this.getHeaders();
+            const th = ths[idx];
+            if (!th) return;
+            th.style.width = '';
+            th.style.minWidth = '';
+            th.style.maxWidth = '';
+            this.rebuildColumnStyles();
+            this.saveColumnWidths();
+        }
+
+        rebuildColumnStyles() {
+            if (!this.colStyleSheet) {
+                let s = document.getElementById(`ant-grid-colstyles-${this.gridId}`);
+                if (!s) {
+                    s = document.createElement('style');
+                    s.id = `ant-grid-colstyles-${this.gridId}`;
+                    document.head.appendChild(s);
+                }
+                this.colStyleSheet = s;
+            }
+            const tableId = this.table.id ? `#${this.table.id}` : '.ant-grid-table';
+            let css = `
+                ${tableId} {
+                    table-layout: fixed !important;
+                    width: max-content !important;
+                    min-width: 100% !important;
+                }
+            `;
+            const ths = this.getHeaders();
+            const hiddenList = Array.isArray(this.hiddenCols) ? this.hiddenCols : [];
+            ths.forEach((th, idx) => {
+                if (hiddenList.includes(idx)) {
+                    css += `
+                        ${tableId} th:nth-child(${idx + 1}),
+                        ${tableId} td:nth-child(${idx + 1}) {
+                            display: none !important;
+                        }
+                    `;
+                } else if (th.style.width) {
+                    const w = parseInt(th.style.width, 10);
+                    const isUltraThin = w <= 15;
+                    css += `
+                        ${tableId} th:nth-child(${idx + 1}),
+                        ${tableId} td:nth-child(${idx + 1}) {
+                            width: ${w}px !important;
+                            min-width: ${w}px !important;
+                            max-width: ${w}px !important;
+                            box-sizing: border-box !important;
+                            overflow: hidden !important;
+                            text-overflow: ellipsis !important;
+                            ${isUltraThin ? 'padding-left: 0 !important; padding-right: 0 !important; font-size: 0 !important; border-right-width: 0 !important; text-indent: -9999px !important; white-space: nowrap !important;' : ''}
+                        }
+                    `;
+                }
+            });
+            this.colStyleSheet.innerHTML = css;
         }
 
         saveColumnWidths() {
@@ -181,11 +256,14 @@
                 const widths = JSON.parse(raw);
                 const ths = this.getHeaders();
                 ths.forEach((th, idx) => {
-                    if (widths[idx]) {
-                        th.style.width = widths[idx];
-                        th.style.minWidth = widths[idx];
+                    if (widths[idx] !== undefined && widths[idx] !== '') {
+                        const w = Math.max(0, parseInt(widths[idx], 10));
+                        th.style.width = w + 'px';
+                        th.style.minWidth = w + 'px';
+                        th.style.maxWidth = w + 'px';
                     }
                 });
+                this.rebuildColumnStyles();
             } catch (e) {}
         }
 
@@ -207,10 +285,13 @@
                     th.appendChild(icon);
                 }
 
-                th.addEventListener('click', (e) => {
-                    if (e.target.classList.contains('ant-grid-resizer')) return;
-                    this.sortColumn(idx);
-                });
+                if (!th.dataset.antSortBound) {
+                    th.dataset.antSortBound = '1';
+                    th.addEventListener('click', (e) => {
+                        if (e.target.classList.contains('ant-grid-resizer')) return;
+                        this.sortColumn(idx);
+                    });
+                }
             });
         }
 
@@ -268,7 +349,9 @@
                 return this.currentSortDir === 'asc' ? comp : -comp;
             });
 
-            rows.forEach(r => tbody.appendChild(r));
+            const frag = document.createDocumentFragment();
+            rows.forEach(r => frag.appendChild(r));
+            tbody.appendChild(frag);
             this.reNumberRows();
 
             if (this.options.enablePagination) {
@@ -350,6 +433,12 @@
                     <div class="ant-grid-ctx-item" data-action="column_settings"><i class="fa-solid fa-table-columns" style="color:#1890ff;"></i> <span>Atur Kolom (Show / Hide)...</span></div>
                     <div class="ant-grid-ctx-divider"></div>
                     <div class="ant-grid-ctx-item" data-action="edit_row"><i class="fa-solid fa-pen-to-square" style="color:#f97316;"></i> <span>Edit Baris (Dobel Klik)</span></div>
+                    <div class="ant-grid-ctx-item" data-action="doc_history" style="color:#0284c7;"><i class="fa-solid fa-clock-rotate-left" style="color:#0284c7;"></i> <span>History Dokumen</span></div>
+                    <div class="ant-grid-ctx-item" data-action="change_klas" style="color:#722ed1;"><i class="fa-solid fa-arrows-split-up-and-left" style="color:#722ed1;"></i> <span>Ganti Klasifikasi (Massal)...</span></div>
+                    <div class="ant-grid-ctx-item" data-action="set_dept" style="color:#08979c;"><i class="fa-solid fa-building-user" style="color:#08979c;"></i> <span>Set Departemen (Massal)...</span></div>
+                    <div class="ant-grid-ctx-item" data-action="request_transfer_plant" style="color:#d46b08;"><i class="fa-solid fa-truck-fast" style="color:#d46b08;"></i> <span>Request Transfer Plant...</span></div>
+                    <div class="ant-grid-ctx-item" data-action="delete_item" style="color:#ff4d4f;"><i class="fa-solid fa-trash-can" style="color:#ff4d4f;"></i> <span>Hapus Barang (Ketik Kode)...</span></div>
+                    <div class="ant-grid-ctx-item" data-action="recover_merge" style="color:#0284c7;"><i class="fa-solid fa-rotate-left" style="color:#0284c7;"></i> <span>Recover / Batalkan Merge...</span></div>
                     <div class="ant-grid-ctx-item" data-action="reset_grid"><i class="fa-solid fa-rotate-left" style="color:#ef4444;"></i> <span>Reset Ukuran &amp; Tampilan Kolom</span></div>
                 `;
                 document.body.appendChild(menu);
@@ -376,6 +465,76 @@
                 }
 
                 window.activeAntGrid = this;
+
+                // Tampilkan opsi spesifik jika callback terdefinisi
+                const docHistItem = menu.querySelector('[data-action="doc_history"]');
+                if (docHistItem) docHistItem.style.display = (typeof this.options.onDocHistory === 'function') ? 'flex' : 'none';
+                const changeKlasItem = menu.querySelector('[data-action="change_klas"]');
+                if (changeKlasItem) {
+                    if (typeof this.options.onChangeKlas === 'function') {
+                        changeKlasItem.style.display = 'flex';
+                        const checkedCount = this.table.querySelectorAll('tbody input.mat-checkbox:checked').length;
+                        const textSpan = changeKlasItem.querySelector('span');
+                        if (textSpan) {
+                            textSpan.innerText = checkedCount > 1 
+                                ? `Ganti Klasifikasi (${checkedCount} Terpilih)...` 
+                                : (checkedCount === 1 ? 'Ganti Klasifikasi (1 Terpilih)...' : 'Ganti Klasifikasi Baris Ini...');
+                        }
+                    } else {
+                        changeKlasItem.style.display = 'none';
+                    }
+                }
+                const setDeptItem = menu.querySelector('[data-action="set_dept"]');
+                if (setDeptItem) {
+                    if (typeof this.options.onSetDept === 'function') {
+                        setDeptItem.style.display = 'flex';
+                        const checkedCount = this.table.querySelectorAll('tbody input.mat-checkbox:checked').length;
+                        const textSpan = setDeptItem.querySelector('span');
+                        if (textSpan) {
+                            textSpan.innerText = checkedCount > 1
+                                ? `Set Departemen (${checkedCount} Terpilih)...`
+                                : (checkedCount === 1 ? 'Set Departemen (1 Terpilih)...' : 'Set Departemen Baris Ini...');
+                        }
+                    } else {
+                        setDeptItem.style.display = 'none';
+                    }
+                }
+                const reqTransferItem = menu.querySelector('[data-action="request_transfer_plant"]');
+                if (reqTransferItem) {
+                    if (typeof this.options.onRequestTransferPlant === 'function') {
+                        reqTransferItem.style.display = 'flex';
+                        const checkedCount = this.table.querySelectorAll('tbody input.mat-checkbox:checked').length;
+                        const textSpan = reqTransferItem.querySelector('span');
+                        if (textSpan) {
+                            textSpan.innerText = checkedCount > 1
+                                ? `Request Transfer Plant (${checkedCount} Terpilih)...`
+                                : (checkedCount === 1 ? 'Request Transfer Plant (1 Terpilih)...' : 'Request Transfer Plant Baris Ini...');
+                        }
+                    } else {
+                        reqTransferItem.style.display = 'none';
+                    }
+                }
+                const delItemMenu = menu.querySelector('[data-action="delete_item"]');
+                if (delItemMenu) {
+                    if (typeof this.options.onDeleteItem === 'function' && this.activeContextTr) {
+                        delItemMenu.style.display = 'flex';
+                        const bcCnt = Number(this.activeContextTr.dataset.bcCnt || 0);
+                        const spanEl = delItemMenu.querySelector('span');
+                        if (bcCnt > 0) {
+                            delItemMenu.style.opacity = '0.45';
+                            delItemMenu.style.color = '#8c8c8c';
+                            if (spanEl) spanEl.innerText = `Hapus Barang (Terkunci: ${bcCnt} History BC)`;
+                        } else {
+                            delItemMenu.style.opacity = '1';
+                            delItemMenu.style.color = '#ff4d4f';
+                            if (spanEl) spanEl.innerText = 'Hapus Barang (Ketik Kode)...';
+                        }
+                    } else {
+                        delItemMenu.style.display = 'none';
+                    }
+                }
+                const recoverItem = menu.querySelector('[data-action="recover_merge"]');
+                if (recoverItem) recoverItem.style.display = (typeof this.options.onRecoverMerge === 'function') ? 'flex' : 'none';
 
                 menu.style.display = 'block';
                 const menuW = menu.offsetWidth || 200;
@@ -422,6 +581,36 @@
                 case 'edit_row':
                     this.triggerEditRow(this.activeContextTr);
                     break;
+                case 'doc_history':
+                    if (typeof this.options.onDocHistory === 'function') {
+                        this.options.onDocHistory(this.activeContextTr);
+                    }
+                    break;
+                case 'change_klas':
+                    if (typeof this.options.onChangeKlas === 'function') {
+                        this.options.onChangeKlas(this.activeContextTr);
+                    }
+                    break;
+                case 'set_dept':
+                    if (typeof this.options.onSetDept === 'function') {
+                        this.options.onSetDept(this.activeContextTr);
+                    }
+                    break;
+                case 'request_transfer_plant':
+                    if (typeof this.options.onRequestTransferPlant === 'function') {
+                        this.options.onRequestTransferPlant(this.activeContextTr);
+                    }
+                    break;
+                case 'delete_item':
+                    if (typeof this.options.onDeleteItem === 'function') {
+                        this.options.onDeleteItem(this.activeContextTr);
+                    }
+                    break;
+                case 'recover_merge':
+                    if (typeof this.options.onRecoverMerge === 'function') {
+                        this.options.onRecoverMerge(this.activeContextTr);
+                    }
+                    break;
                 case 'reset_grid':
                     this.resetGridSettings();
                     break;
@@ -431,11 +620,41 @@
         // ---------------------------------------------------------------------
         // 5. CLIPBOARD & EXPORT EXCEL/CSV
         // ---------------------------------------------------------------------
+        getVisibleExportHeaders() {
+            return this.getHeaders().filter((th, idx) => {
+                if (this.options.skipCols.includes(idx)) return false;
+                if (th.style.display === 'none') return false;
+                if (Array.isArray(this.hiddenCols) && this.hiddenCols.includes(idx)) return false;
+                try {
+                    if (window.getComputedStyle(th).display === 'none') return false;
+                } catch (e) {}
+                return true;
+            });
+        }
+
+        getVisibleExportRows() {
+            return this.getBodyRows().filter(r => r.style.display !== 'none' && r.cells.length > 1);
+        }
+
+        extractCellValue(td, preferNumber = false) {
+            if (!td) return '';
+            const inp = td.querySelector('input, select');
+            if (inp) return inp.value.trim();
+            if (preferNumber && typeof td.dataset.exportNum !== 'undefined') {
+                const n = Number(td.dataset.exportNum);
+                return isNaN(n) ? td.dataset.exportNum : n;
+            }
+            if (typeof td.dataset.exportVal !== 'undefined') {
+                return td.dataset.exportVal;
+            }
+            return td.innerText.trim();
+        }
+
         copyClipboard(onlySelected = false) {
-            const rows = onlySelected && this.activeContextTr ? [this.activeContextTr] : this.getBodyRows().filter(r => r.style.display !== 'none');
+            const rows = onlySelected && this.activeContextTr ? [this.activeContextTr] : this.getVisibleExportRows();
             if (rows.length === 0) return;
 
-            const ths = this.getHeaders().filter((th, idx) => th.style.display !== 'none' && !this.options.skipCols.includes(idx));
+            const ths = this.getVisibleExportHeaders();
             let out = [];
             
             // Header baris
@@ -446,10 +665,7 @@
                 const rowVals = [];
                 ths.forEach(th => {
                     const idx = parseInt(th.dataset.colIndex);
-                    const td = r.cells[idx];
-                    let val = td ? td.innerText.trim() : '';
-                    const inp = td ? td.querySelector('input, select') : null;
-                    if (inp) val = inp.value.trim();
+                    const val = String(this.extractCellValue(r.cells[idx], false));
                     rowVals.push(val.replace(/\r?\n|\r/g, ' '));
                 });
                 out.push(rowVals.join('\t'));
@@ -472,58 +688,77 @@
                 return;
             }
 
-            const ths = this.getHeaders().filter((th, idx) => th.style.display !== 'none' && !this.options.skipCols.includes(idx));
-            const rows = this.getBodyRows().filter(r => r.style.display !== 'none');
+            const ths = this.getVisibleExportHeaders();
+            const rows = this.getVisibleExportRows();
+            if (rows.length === 0) {
+                if (typeof Swal !== 'undefined') Swal.fire('Informasi', 'Tidak ada data yang tampil pada layar untuk diekspor.', 'info');
+                return;
+            }
 
-            const data = [];
-            // Header
-            data.push(ths.map(th => th.dataset.colName || th.innerText.trim()));
+            const headers = ths.map(th => (th.dataset.colName || th.innerText.trim()).replace(/[▲▼↕]/g, '').trim());
+            const data = [headers];
+            const colMaxWidths = headers.map(h => Math.max(10, Math.min(40, String(h).length + 4)));
 
-            // Data
+            // Data sesuai urutan, filter, dan kolom terlihat di layar
             rows.forEach(r => {
                 const rowVals = [];
-                ths.forEach(th => {
+                ths.forEach((th, cPos) => {
                     const idx = parseInt(th.dataset.colIndex);
-                    const td = r.cells[idx];
-                    let val = td ? td.innerText.trim() : '';
-                    const inp = td ? td.querySelector('input, select') : null;
-                    if (inp) val = inp.value.trim();
+                    const val = this.extractCellValue(r.cells[idx], true);
+                    const len = String(val).length + 2;
+                    if (len > colMaxWidths[cPos]) colMaxWidths[cPos] = Math.min(48, len);
                     rowVals.push(val);
                 });
                 data.push(rowVals);
             });
 
+            const meta = (typeof this.options.getExportMeta === 'function') ? this.options.getExportMeta(rows.length) : null;
+            const sheetName = (meta && meta.sheetName) ? String(meta.sheetName).slice(0, 31) : 'Data';
+            const rawTitle = (meta && meta.exportTitle) ? meta.exportTitle : this.options.exportTitle;
+            const dateStr = new Date().toISOString().slice(0, 10);
+            const safeTitle = String(rawTitle || 'Data_Export').replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
+            const filename = `${safeTitle}_${dateStr}.xlsx`;
+
             const ws = XLSX.utils.aoa_to_sheet(data);
+            ws['!cols'] = colMaxWidths.map(w => ({ wch: w }));
             const wb = XLSX.utils.book_new();
-            XLSX.utils.book_append_sheet(wb, ws, "Data");
-            const filename = `${this.options.exportTitle.replace(/[^a-zA-Z0-9_-]/g, '_')}_${new Date().toISOString().slice(0, 10)}.xlsx`;
+            XLSX.utils.book_append_sheet(wb, ws, sheetName);
+
+            if (meta && Array.isArray(meta.infoRows) && meta.infoRows.length > 0) {
+                const wsInfo = XLSX.utils.aoa_to_sheet(meta.infoRows);
+                wsInfo['!cols'] = [{ wch: 24 }, { wch: 55 }];
+                XLSX.utils.book_append_sheet(wb, wsInfo, 'Info Filter');
+            }
+
             XLSX.writeFile(wb, filename);
         }
 
         exportCSV() {
-            const ths = this.getHeaders().filter((th, idx) => th.style.display !== 'none' && !this.options.skipCols.includes(idx));
-            const rows = this.getBodyRows().filter(r => r.style.display !== 'none');
+            const ths = this.getVisibleExportHeaders();
+            const rows = this.getVisibleExportRows();
+            if (rows.length === 0) return;
 
             let csv = [];
-            csv.push(ths.map(th => '"' + (th.dataset.colName || th.innerText.trim()).replace(/"/g, '""') + '"').join(','));
+            csv.push(ths.map(th => '"' + (th.dataset.colName || th.innerText.trim()).replace(/[▲▼↕]/g, '').trim().replace(/"/g, '""') + '"').join(','));
 
             rows.forEach(r => {
                 const rowVals = [];
                 ths.forEach(th => {
                     const idx = parseInt(th.dataset.colIndex);
-                    const td = r.cells[idx];
-                    let val = td ? td.innerText.trim() : '';
-                    const inp = td ? td.querySelector('input, select') : null;
-                    if (inp) val = inp.value.trim();
+                    const val = String(this.extractCellValue(r.cells[idx], true));
                     rowVals.push('"' + val.replace(/"/g, '""') + '"');
                 });
                 csv.push(rowVals.join(','));
             });
 
+            const meta = (typeof this.options.getExportMeta === 'function') ? this.options.getExportMeta(rows.length) : null;
+            const rawTitle = (meta && meta.exportTitle) ? meta.exportTitle : this.options.exportTitle;
+            const safeTitle = String(rawTitle || 'Data_Export').replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
+
             const blob = new Blob([csv.join('\n')], { type: 'text/csv;charset=utf-8;' });
             const link = document.createElement('a');
             link.href = URL.createObjectURL(blob);
-            link.download = `${this.options.exportTitle.replace(/[^a-zA-Z0-9_-]/g, '_')}_${new Date().toISOString().slice(0, 10)}.csv`;
+            link.download = `${safeTitle}_${new Date().toISOString().slice(0, 10)}.csv`;
             link.click();
         }
 
@@ -559,7 +794,12 @@
             ths.forEach((th, idx) => {
                 if (this.options.skipCols.includes(idx)) return;
                 const name = th.dataset.colName || th.innerText.trim();
-                const isVisible = th.style.display !== 'none';
+                const isHiddenByList = Array.isArray(this.hiddenCols) && this.hiddenCols.includes(idx);
+                let isHiddenByCss = false;
+                try {
+                    isHiddenByCss = window.getComputedStyle(th).display === 'none';
+                } catch (e) {}
+                const isVisible = th.style.display !== 'none' && !isHiddenByList && !isHiddenByCss;
                 html += `
                     <label style="display:flex; align-items:center; gap:8px; padding:3px 0; cursor:pointer; font-size:11px;">
                         <input type="checkbox" data-idx="${idx}" ${isVisible ? 'checked' : ''} style="cursor:pointer;">
@@ -586,37 +826,37 @@
             modal.classList.add('active');
         }
 
-        setHiddenColumns(hiddenCols) {
+        setHiddenColumns(hiddenCols, notify = true) {
+            this.hiddenCols = Array.isArray(hiddenCols) ? hiddenCols.filter(idx => !this.options.skipCols.includes(idx)) : [];
             const ths = this.getHeaders();
-            const rows = this.getBodyRows();
-
             ths.forEach((th, idx) => {
                 if (this.options.skipCols.includes(idx)) return;
-                const hide = hiddenCols.includes(idx);
-                th.style.display = hide ? 'none' : '';
+                th.style.display = this.hiddenCols.includes(idx) ? 'none' : '';
             });
 
-            rows.forEach(r => {
-                ths.forEach((th, idx) => {
-                    if (this.options.skipCols.includes(idx)) return;
-                    if (r.cells[idx]) {
-                        r.cells[idx].style.display = hiddenCols.includes(idx) ? 'none' : '';
-                    }
-                });
-            });
+            this.rebuildColumnStyles();
 
             try {
-                localStorage.setItem(`ant_grid_hidden_${this.gridId}`, JSON.stringify(hiddenCols));
+                localStorage.setItem(`ant_grid_hidden_${this.gridId}`, JSON.stringify(this.hiddenCols));
             } catch (e) {}
+
+            if (notify && typeof this.options.onColumnVisibilityChange === 'function') {
+                this.options.onColumnVisibilityChange(this.hiddenCols.slice(), this);
+            }
         }
 
         restoreColumnSettings() {
             try {
                 const raw = localStorage.getItem(`ant_grid_hidden_${this.gridId}`);
-                if (!raw) return;
+                if (!raw) {
+                    this.hiddenCols = [];
+                    return;
+                }
                 const hiddenCols = JSON.parse(raw);
-                if (Array.isArray(hiddenCols)) {
-                    this.setHiddenColumns(hiddenCols);
+                if (Array.isArray(hiddenCols) && hiddenCols.length > 0) {
+                    this.setHiddenColumns(hiddenCols, false);
+                } else {
+                    this.hiddenCols = [];
                 }
             } catch (e) {}
         }
@@ -627,18 +867,23 @@
                 localStorage.removeItem(`ant_grid_hidden_${this.gridId}`);
             } catch (e) {}
 
+            this.hiddenCols = [];
+            if (this.colStyleSheet) this.colStyleSheet.innerHTML = '';
+
             const ths = this.getHeaders();
             ths.forEach(th => {
                 th.style.width = '';
                 th.style.minWidth = '';
+                th.style.maxWidth = '';
                 th.style.display = '';
             });
-            this.getBodyRows().forEach(r => {
-                Array.from(r.cells).forEach(td => td.style.display = '');
-            });
 
+            this.rebuildColumnStyles();
             this.customFilter = null;
             this.applyCustomFilter();
+            if (typeof this.options.onColumnVisibilityChange === 'function') {
+                this.options.onColumnVisibilityChange([], this);
+            }
 
             if (typeof Swal !== 'undefined') {
                 Swal.fire({ icon: 'success', title: 'Reset Berhasil', text: 'Ukuran kolom dan pengaturan tampilan telah dikembalikan ke setelan awal.', timer: 1500, showConfirmButton: false });
@@ -906,7 +1151,24 @@
             if (this.options.enableResize) this.initResizing();
             if (this.options.enableSort) this.initSorting();
             this.restoreColumnSettings();
+            this.rebuildColumnStyles();
             if (this.options.enablePagination) this.updatePagination();
+        }
+
+        destroy() {
+            if (this.colStyleSheet) {
+                this.colStyleSheet.remove();
+                this.colStyleSheet = null;
+            }
+            if (this.table) {
+                this.table.querySelectorAll('.ant-grid-resizer').forEach(el => el.remove());
+                this.table.querySelectorAll('thead th').forEach(th => {
+                    th.style.width = '';
+                    th.style.minWidth = '';
+                    th.style.maxWidth = '';
+                    th.classList.remove('sortable', 'sort-asc', 'sort-desc');
+                });
+            }
         }
     }
 

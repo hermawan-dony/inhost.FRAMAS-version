@@ -104,6 +104,9 @@ class CeisaJsonBuilder
             ];
         }
 
+        // 2b. Auto-heal skema tabel CEISA 4.0 jika ada kolom resmi yang belum dibuat
+        self::autoHealTableSchema($koneksi);
+
         // 3. Sanitasi Karakter Teks Barang, Bahan Baku & Entitas (Kutip Ganda & Line Break)
         $cleanStmt = $koneksi->prepare("UPDATE bc_ceisa_barang SET 
             uraian = REPLACE(REPLACE(REPLACE(uraian, '\"', \"''\"), CHAR(13), ''), CHAR(10), ' '),
@@ -220,11 +223,29 @@ class CeisaJsonBuilder
         // 1. Nomor Identitas NPWP (15/16 digit) dikonversi ke format standar NITKU (22 digit)
         // 2. Cegah error "is an invalid date [CODE:1034]" jika tanggal ijin kosong/invalid
         if (isset($decoded['entitas']) && is_array($decoded['entitas'])) {
+            // Deduplikasi entitas jika ada duplikasi seri & peran
+            $uniqEnt = [];
+            foreach ($decoded['entitas'] as $e) {
+                $uniqKey = ($e['seriEntitas'] ?? '') . '_' . ($e['kodeEntitas'] ?? '');
+                if (!isset($uniqEnt[$uniqKey])) {
+                    $uniqEnt[$uniqKey] = $e;
+                }
+            }
+            $decoded['entitas'] = array_values($uniqEnt);
             foreach ($decoded['entitas'] as &$ent) {
+                $kdEnt = (string)($ent['kodeEntitas'] ?? '');
+                $kdNeg = strtoupper(trim((string)($ent['kodeNegara'] ?? '')));
+                $isForeignEnt = ($kdNeg !== '' && $kdNeg !== 'ID') || ($kode_dokumen === '30' && in_array($kdEnt, ['6', '8', '11', '12'], true));
+
                 // Normalisasi NITKU 22 Digit untuk nomor identitas
                 if (isset($ent['nomorIdentitas'])) {
                     $rawId = preg_replace('/[^0-9]/', '', (string)$ent['nomorIdentitas']);
-                    if (strlen($rawId) === 15) {
+                    if (empty($rawId)) {
+                        if ($isForeignEnt) {
+                            $ent['kodeJenisIdentitas'] = '4'; // Lainnya
+                            $ent['nomorIdentitas'] = '-';
+                        }
+                    } elseif (strlen($rawId) === 15) {
                         $ent['nomorIdentitas'] = '0' . $rawId . '000000';
                         $ent['kodeJenisIdentitas'] = '6';
                     } elseif (strlen($rawId) === 16) {
@@ -267,6 +288,8 @@ class CeisaJsonBuilder
                 if ($api === '2') $api = '02';
                 if (in_array($api, ['01', '02'], true)) {
                     $ent['kodeJenisApi'] = $api;
+                } elseif ($isForeignEnt) {
+                    unset($ent['kodeJenisApi']);
                 } elseif (in_array($kdEnt, ['1', '2', '3', '7', '8', '9'], true) || in_array($kode_dokumen, ['40', '41'], true)) {
                     $ent['kodeJenisApi'] = '02';
                 } else {
@@ -530,5 +553,60 @@ class CeisaJsonBuilder
             }
         }
         return $deleted;
+    }
+
+    /**
+     * Auto-heal skema tabel CEISA 4.0 jika ada kolom resmi yang belum dibuat
+     */
+    public static function autoHealTableSchema(mysqli $koneksi): void
+    {
+        static $healed = false;
+        if ($healed) return;
+
+        $checkMap = [
+            'bc_ceisa_header' => [
+                'kode_jenis_pengeluaran' => 'varchar(10) DEFAULT NULL',
+                'barang_kiriman' => 'varchar(10) DEFAULT NULL',
+                'flag_konsol' => 'varchar(10) DEFAULT NULL',
+                'kode_jenis_pengangkutan' => 'varchar(10) DEFAULT NULL',
+                'flag_proporsional_netto' => 'varchar(10) DEFAULT NULL'
+            ],
+            'bc_ceisa_barang' => [
+                'flag_4_tahun' => 'varchar(10) DEFAULT NULL',
+                'kode_jenis_ekspor' => 'varchar(10) DEFAULT NULL',
+                'metode_penentuan_nilai' => 'varchar(10) DEFAULT NULL',
+                'alasan_metode_penentuan_nilai' => 'varchar(255) DEFAULT NULL',
+                'statement_perbedaan_harga' => 'varchar(255) DEFAULT NULL'
+            ],
+            'bc_ceisa_entitas' => [
+                'kode_kategori_konsolidator' => 'varchar(10) DEFAULT NULL',
+                'kode_afiliasi' => 'varchar(10) DEFAULT NULL'
+            ],
+            'bc_ceisa_kemasan' => [
+                'nomor_segel' => 'varchar(50) DEFAULT NULL'
+            ],
+            'bc_ceisa_kontainer' => [
+                'nomor_segel' => 'varchar(50) DEFAULT NULL'
+            ],
+            'bc_ceisa_pengangkut' => [
+                'cara_pengangkutan_lainnya' => 'varchar(100) DEFAULT NULL'
+            ]
+        ];
+
+        foreach ($checkMap as $table => $cols) {
+            $existing = [];
+            $res = $koneksi->query("SHOW COLUMNS FROM `$table`");
+            if ($res) {
+                while ($r = $res->fetch_assoc()) {
+                    $existing[strtolower($r['Field'])] = true;
+                }
+            }
+            foreach ($cols as $col => $def) {
+                if (!isset($existing[strtolower($col)])) {
+                    @$koneksi->query("ALTER TABLE `$table` ADD COLUMN `$col` $def");
+                }
+            }
+        }
+        $healed = true;
     }
 }

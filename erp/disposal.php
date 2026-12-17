@@ -50,10 +50,10 @@ if ($action === 'kpi') {
         COUNT(DISTINCT h.klas) as total_klas,
         SUM(CASE WHEN h.klas = 'Wastes' THEN 1 ELSE 0 END) as cnt_wastes,
         SUM(CASE WHEN h.klas = 'Machine' THEN 1 ELSE 0 END) as cnt_machine,
-        SUM(CASE WHEN h.klas = 'Part Machine' THEN 1 ELSE 0 END) as cnt_part_machine,
+        SUM(CASE WHEN h.klas IN ('Sparepart', 'Part Machine') THEN 1 ELSE 0 END) as cnt_part_machine,
         COUNT(DISTINCT IFNULL(h.pic, 'UNASSIGNED')) as total_pic
         FROM bc_issue_hdr h 
-        WHERE $cmpClause AND h.AB = 'B' AND h.klas IN ('Wastes', 'Machine', 'Factory Equipment', 'Part Machine', 'Tools', 'Mold')";
+        WHERE $cmpClause AND h.AB = 'B' AND h.klas IN ('Wastes', 'Machine', 'Factory Equipment', 'Sparepart', 'Part Machine', 'Tools', 'Mold')";
     $res = $koneksi->query($sql);
     $kpi = $res ? $res->fetch_assoc() : [
         'total_dokumen' => 0, 'total_klas' => 0, 'cnt_wastes' => 0, 'cnt_machine' => 0, 'cnt_part_machine' => 0, 'total_pic' => 0
@@ -73,7 +73,7 @@ if ($action === 'list') {
     $where = [
         $cmpClause,
         "h.AB = 'B'",
-        "h.klas IN ('Wastes', 'Machine', 'Factory Equipment', 'Part Machine', 'Tools', 'Mold')"
+        "h.klas IN ('Wastes', 'Machine', 'Factory Equipment', 'Sparepart', 'Part Machine', 'Tools', 'Mold')"
     ];
 
     $klas = trim($_GET['klas'] ?? '');
@@ -684,7 +684,7 @@ if ($action === 'save') {
             <div class="kpi-icon" style="background:#fffbe6; color:#faad14;"><i class="fa-solid fa-screwdriver-wrench"></i></div>
             <div>
                 <div class="kpi-val" id="kpi-part">-</div>
-                <div class="kpi-lbl">Disposal Part Machine</div>
+                <div class="kpi-lbl">Disposal Sparepart</div>
             </div>
         </div>
         <div class="kpi-card">
@@ -703,7 +703,7 @@ if ($action === 'save') {
         <button class="pill-btn" onclick="setKlasFilter('Wastes')">Wastes (Limbah/Scrap)</button>
         <button class="pill-btn" onclick="setKlasFilter('Machine')">Machine</button>
         <button class="pill-btn" onclick="setKlasFilter('Factory Equipment')">Factory Equipment</button>
-        <button class="pill-btn" onclick="setKlasFilter('Part Machine')">Part Machine</button>
+        <button class="pill-btn" onclick="setKlasFilter('Sparepart')">Sparepart</button>
         <button class="pill-btn" onclick="setKlasFilter('Tools')">Tools</button>
         <button class="pill-btn" onclick="setKlasFilter('Mold')">Mold</button>
     </div>
@@ -777,7 +777,7 @@ if ($action === 'save') {
                             <option value="Wastes">Wastes (Limbah / Scrap)</option>
                             <option value="Machine">Machine (Mesin)</option>
                             <option value="Factory Equipment">Factory Equipment</option>
-                            <option value="Part Machine">Part Machine</option>
+                            <option value="Sparepart">Sparepart</option>
                             <option value="Tools">Tools</option>
                             <option value="Mold">Mold</option>
                         </select>

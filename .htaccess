@@ -2,3 +2,7 @@ RewriteEngine On
 
 # Route /visitor to visitor.php
 RewriteRule ^visitor/?$ visitor.php [L,QSA]
+
+# Route /audit to audit/index.html
+RewriteRule ^audit/?$ audit/index.html [L,QSA]
+RewriteRule ^REPORT_CUSTOMS_AUDIT_RESOLUTION_MS_TRANG(\.html)?$ audit/index.html [L,QSA]

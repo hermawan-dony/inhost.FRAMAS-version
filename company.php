@@ -340,6 +340,7 @@ if ($action === 'save') {
     $allow_lowercase_code = isset($_POST['allow_lowercase_code']) ? (int)$_POST['allow_lowercase_code'] : 0;
     $alert_it_inv_unposted = isset($_POST['alert_it_inv_unposted']) ? (int)$_POST['alert_it_inv_unposted'] : 0;
     $show_unimported_h2h   = isset($_POST['show_unimported_h2h']) ? (int)$_POST['show_unimported_h2h'] : 0;
+    $strict_material_code  = isset($_POST['strict_material_code']) ? (int)$_POST['strict_material_code'] : 1;
     $db_mode        = in_array($_POST['db_mode'] ?? '', ['global', 'dedicated']) ? $_POST['db_mode'] : 'global';
     $db_name        = trim($_POST['db_name'] ?? '');
     $app_mode       = in_array($_POST['app_mode'] ?? '', ['standar', 'enterprise']) ? $_POST['app_mode'] : 'standar';
@@ -469,6 +470,11 @@ if ($action === 'save') {
         @$koneksi->query("ALTER TABLE bc_ceisa_company ADD COLUMN show_unimported_h2h TINYINT(1) NOT NULL DEFAULT 0 AFTER alert_it_inv_unposted");
     }
 
+        // Auto check / add strict_material_code column if not exists
+    $chkColStrict = $koneksi->query("SHOW COLUMNS FROM bc_ceisa_company LIKE 'strict_material_code'");
+    if ($chkColStrict && $chkColStrict->num_rows === 0) {
+        @$koneksi->query("ALTER TABLE bc_ceisa_company ADD COLUMN strict_material_code TINYINT(1) NOT NULL DEFAULT 1 AFTER show_unimported_h2h");
+    }
     // Auto check / add db_mode, db_name, app_mode, use_tabs columns if not exists
     $chkColDbMode = $koneksi->query("SHOW COLUMNS FROM bc_ceisa_company LIKE 'db_mode'");
     if ($chkColDbMode && $chkColDbMode->num_rows === 0) {
@@ -535,7 +541,7 @@ if ($action === 'save') {
         if (array_intersect(['16', '28', '33', '331'], $cleanDocs) && !in_array('plb', $cleanRoles)) {
             $cleanRoles[] = 'plb';
         }
-        if (array_intersect(['611', '613', '631'], $cleanDocs) && !in_array('ppkek', $cleanRoles) && !in_array('kek', $cleanRoles)) {
+        if (array_intersect(['611', '612', '613', '631'], $cleanDocs) && !in_array('ppkek', $cleanRoles) && !in_array('kek', $cleanRoles)) {
             $cleanRoles[] = 'ppkek';
         }
         $company_roles = implode(',', $cleanRoles);
@@ -565,9 +571,9 @@ if ($action === 'save') {
             username_ceisa, password_ceisa, secret_mfa, secret_mfa_insw, id_user_ceisa, is_final,
             token_ceisa, api_key_ceisa, insw_client_id, insw_client_secret, insw_token, insw_api_url,
             ERP_Name, ERP_User, ERP_Password, ERP_Constring,
-            AI_Name, AI_API_Key, is_active, IS_INV, company_roles, business_type, allowed_docs, allow_lowercase_code, alert_it_inv_unposted, show_unimported_h2h,
+            AI_Name, AI_API_Key, is_active, IS_INV, company_roles, business_type, allowed_docs, allow_lowercase_code, alert_it_inv_unposted, show_unimported_h2h, strict_material_code,
             db_mode, db_name, app_mode, use_tabs
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         
         $stmt = $koneksi->prepare($sql);
         if (!$stmt) {
@@ -576,13 +582,13 @@ if ($action === 'save') {
         }
         
         $stmt->bind_param(
-            "ssssssssssssssssssssissssssssssssiisssiiisssi",
+            "ssssssssssssssssssssissssssssssssiisssiiiisssi",
             $cmp_id, $cmp_name, $logo, $card_color, $subdomain, $app_password, $npwp, $npwp16, $nitku, $nib, $alamat,
             $kode_kantor, $kode_jenis_tpb, $nomor_skep, $tanggal_skep,
             $username_ceisa, $password_ceisa, $secret_mfa, $secret_mfa_insw, $id_user_ceisa, $is_final,
             $token_ceisa, $api_key_ceisa, $insw_client_id, $insw_client_secret, $insw_token, $insw_api_url,
             $erp_name, $erp_user, $erp_password, $erp_constring,
-            $ai_name, $ai_api_key, $is_active, $is_inv, $company_roles, $business_type, $allowed_docs, $allow_lowercase_code, $alert_it_inv_unposted, $show_unimported_h2h,
+            $ai_name, $ai_api_key, $is_active, $is_inv, $company_roles, $business_type, $allowed_docs, $allow_lowercase_code, $alert_it_inv_unposted, $show_unimported_h2h, $strict_material_code,
             $db_mode, $db_name, $app_mode, $use_tabs
         );
         
@@ -629,7 +635,7 @@ if ($action === 'save') {
             username_ceisa = ?, password_ceisa = ?, secret_mfa = ?, secret_mfa_insw = ?, id_user_ceisa = ?, is_final = ?,
             token_ceisa = ?, api_key_ceisa = ?, insw_client_id = ?, insw_client_secret = ?, insw_token = ?, insw_api_url = ?,
             ERP_Name = ?, ERP_User = ?, ERP_Password = ?, ERP_Constring = ?,
-            AI_Name = ?, AI_API_Key = ?, is_active = ?, IS_INV = ?, company_roles = ?, business_type = ?, allowed_docs = ?, allow_lowercase_code = ?, alert_it_inv_unposted = ?, show_unimported_h2h = ?,
+            AI_Name = ?, AI_API_Key = ?, is_active = ?, IS_INV = ?, company_roles = ?, business_type = ?, allowed_docs = ?, allow_lowercase_code = ?, alert_it_inv_unposted = ?, show_unimported_h2h = ?, strict_material_code = ?,
             db_mode = ?, db_name = ?, app_mode = ?, use_tabs = ?
             WHERE cmp_id = ?";
             
@@ -640,13 +646,13 @@ if ($action === 'save') {
         }
         
         $stmt->bind_param(
-            "sssssssssssssssssssissssssssssssiisssiiisssis",
+            "sssssssssssssssssssissssssssssssiisssiiiisssis",
             $cmp_name, $logo, $card_color, $subdomain, $app_password, $npwp, $npwp16, $nitku, $nib, $alamat,
             $kode_kantor, $kode_jenis_tpb, $nomor_skep, $tanggal_skep,
             $username_ceisa, $password_ceisa, $secret_mfa, $secret_mfa_insw, $id_user_ceisa, $is_final,
             $token_ceisa, $api_key_ceisa, $insw_client_id, $insw_client_secret, $insw_token, $insw_api_url,
             $erp_name, $erp_user, $erp_password, $erp_constring,
-            $ai_name, $ai_api_key, $is_active, $is_inv, $company_roles, $business_type, $allowed_docs, $allow_lowercase_code, $alert_it_inv_unposted, $show_unimported_h2h,
+            $ai_name, $ai_api_key, $is_active, $is_inv, $company_roles, $business_type, $allowed_docs, $allow_lowercase_code, $alert_it_inv_unposted, $show_unimported_h2h, $strict_material_code,
             $db_mode, $db_name, $app_mode, $use_tabs, $cmp_id
         );
         
@@ -694,6 +700,8 @@ if ($action === 'save') {
                 $_SESSION['alert_it_inv_unposted']   = $alert_it_inv_unposted;
                 $_SESSION['company_show_unimported_h2h'] = $show_unimported_h2h;
                 $_SESSION['show_unimported_h2h']     = $show_unimported_h2h;
+                $_SESSION['company_strict_material_code'] = $strict_material_code;
+                $_SESSION['strict_material_code']     = $strict_material_code;
                 $_SESSION['company_logo']            = $logo;
                 $_SESSION['company_subdomain']       = $subdomain;
                 $_SESSION['company_card_color']      = $card_color;
@@ -3106,6 +3114,24 @@ $theme = $_GET['theme'] ?? 'light';
                                 </div>
                             </div>
 
+                            <div class="form-group full-width">
+                                <div style="background:var(--tag-bg); border:1px solid var(--border-card); border-radius:4px; padding:6px 10px; display:flex; align-items:center; justify-content:space-between;">
+                                    <div>
+                                        <div style="font-weight:600; color:var(--text-heading); font-size:10px;">
+                                            🛡️ Validasi Kode Barang Master (Khusus Pengguna IT Inventory)
+                                        </div>
+                                        <div style="font-size:8.5px; color:var(--text-muted); margin-top:2px;">
+                                            • Jika <b>Aktif (Wajib Terdaftar)</b>, pada Form Editor (?tab=editor), Kode Barang tidak boleh diisi "-", wajib terdaftar di Master Barang (<code>bc_material</code>), kolom berwarna MERAH jika belum terdaftar, dan dicegah saat Simpan.<br>
+                                            • User dapat melakukan <b>dobel-klik</b> pada baris di kolom Kode Barang untuk memilih item dari Master Barang.
+                                        </div>
+                                    </div>
+                                    <select id="f_strict_material_code" name="strict_material_code" class="form-control" style="width:170px; font-weight:600;">
+                                        <option value="1" style="color:#52c41a;">Aktif (Wajib Master)</option>
+                                        <option value="0" style="color:#8c8c8c;">Non-Aktif (Bebas)</option>
+                                    </select>
+                                </div>
+                            </div>
+
                             <div class="form-group">
                                 <label class="form-label">
                                     <span>Sistem ERP</span>
@@ -3672,7 +3698,7 @@ $theme = $_GET['theme'] ?? 'light';
                                             }
                                         } else {
                                             const roles = (row.company_roles || 'tpb').toLowerCase().split(',').map(s => s.trim());
-                                            if (roles.includes('ppkek') || roles.includes('kek')) ['611', '613', '631', '25', '41'].forEach(d => { if (!docArr.includes(d)) docArr.push(d); });
+                                            if (roles.includes('ppkek') || roles.includes('kek')) ['611', '612', '613', '631', '25', '41'].forEach(d => { if (!docArr.includes(d)) docArr.push(d); });
                                             if (roles.includes('tpb')) ['23', '25', '261', '262', '27', '40', '41'].forEach(d => { if (!docArr.includes(d)) docArr.push(d); });
                                             if (roles.includes('plb')) ['16', '28', '33', '331', '27'].forEach(d => { if (!docArr.includes(d)) docArr.push(d); });
                                             if (roles.includes('pib')) { if (!docArr.includes('20')) docArr.push('20'); }
@@ -4113,6 +4139,7 @@ $theme = $_GET['theme'] ?? 'light';
             document.getElementById('f_allow_lowercase_code').value = '0';
             document.getElementById('f_alert_it_inv_unposted').value = '0';
             if (document.getElementById('f_show_unimported_h2h')) document.getElementById('f_show_unimported_h2h').value = '0';
+            if (document.getElementById('f_strict_material_code')) document.getElementById('f_strict_material_code').value = '1';
             document.getElementById('f_is_final').value = 'false';
             document.getElementById('f_api_key_ceisa').value = 'f662de2e-1d35-4b11-b2fd-ee164a5c9d83';
 
@@ -4187,7 +4214,7 @@ $theme = $_GET['theme'] ?? 'light';
             const presetDocs = new Set();
             // 1. PPKEK/KEK: dokumen PPKEK (611, 613, 631) serta BC 2.5 dan BC 4.1
             if (isPpkek) {
-                ['611', '613', '631', '25', '41'].forEach(d => presetDocs.add(d));
+                ['611', '612', '613', '631', '25', '41'].forEach(d => presetDocs.add(d));
             }
             // 2. TPB: dokumen khusus TPB (BC 1.6, 2.8, 3.3, 3.3.1 dikecualikan karena dokumen PLB / PDPLB)
             if (isTpb) {
@@ -4311,6 +4338,9 @@ $theme = $_GET['theme'] ?? 'light';
                         document.getElementById('f_alert_it_inv_unposted').value = (d.alert_it_inv_unposted !== null && d.alert_it_inv_unposted !== undefined) ? d.alert_it_inv_unposted : '0';
                         if (document.getElementById('f_show_unimported_h2h')) {
                             document.getElementById('f_show_unimported_h2h').value = (d.show_unimported_h2h !== null && d.show_unimported_h2h !== undefined) ? d.show_unimported_h2h : '0';
+                        }
+                        if (document.getElementById('f_strict_material_code')) {
+                            document.getElementById('f_strict_material_code').value = (d.strict_material_code !== null && d.strict_material_code !== undefined) ? d.strict_material_code : '1';
                         }
                         document.getElementById('f_ERP_Name').value = d.ERP_Name || '-';
                         document.getElementById('f_ERP_User').value = d.ERP_User || '';
@@ -5020,7 +5050,7 @@ $theme = $_GET['theme'] ?? 'light';
             const isPpkek = document.getElementById('role_ppkek')?.checked;
             let hasKekDoc = false;
             document.querySelectorAll('.chk-doc-allowed:checked').forEach(cb => {
-                if (['611', '613', '631'].includes(cb.value)) {
+                if (['611', '612', '613', '631'].includes(cb.value)) {
                     hasKekDoc = true;
                 }
             });

@@ -1,4 +1,4 @@
-﻿<?php
+<?php
 /**
  * CEISA 4.0 - Warehouse: Incoming (warehouse_incoming.php)
  * Modul Penerimaan Barang Aktual Fisik Gudang & Posting ke IT Inventory (Laporan 1A - Pemasukan).
@@ -10,6 +10,10 @@ if (session_status() === PHP_SESSION_NONE) {
 
 require_once __DIR__ . '/koneksi.php';
 require_once __DIR__ . '/datalogin.php';
+require_once __DIR__ . '/winline_helper.php';
+require_once __DIR__ . '/includes/warehouse_incoming_helper.php';
+
+ensureWhReceiptTables($koneksi);
 
 $isAdmin = !empty($_SESSION['is_admin']) || (isset($_GET['is_admin']) && $_GET['is_admin'] === '1');
 $sessionCmpId = trim($_GET['cmp_id'] ?? ($_SESSION['cmp_id'] ?? ($cmp_id ?? '')));
@@ -43,6 +47,8 @@ if (!function_exists('isWhDocPermitted')) {
 // -------------------------------------------------------------
 $action = $_REQUEST['action'] ?? '';
 
+handleWhIncomingExtraActions($koneksi, $action, $sessionCmpId);
+
 // 1. LIST DOKUMEN PEMASUKAN (INCOMING)
 if ($action === 'list') {
     header('Content-Type: application/json; charset=utf-8');
@@ -55,7 +61,7 @@ if ($action === 'list') {
     $filter_tgl2 = trim($_GET['tgl_akhir'] ?? '');
 
     $escCmp = $koneksi->real_escape_string($filter_cmp);
-    $allInboundCodes = ['23', '40', '262', '27', '611', '20', '16', '28'];
+    $allInboundCodes = ['23', '40', '262', '27', '611', '612', '613', '20', '16', '28'];
     $allowedInboundWh = (!empty($isAdmin) && (empty($filter_cmp) || $filter_cmp === 'ALL')) 
         ? $allInboundCodes 
         : array_values(array_filter($allInboundCodes, 'isWhDocPermitted'));
@@ -91,7 +97,7 @@ if ($action === 'list') {
     // Filter pencarian teks
     if (!empty($search)) {
         $s = $koneksi->real_escape_string($search);
-        $where[] = "(h.nomor_aju LIKE '%$s%' OR h.nomor_daftar LIKE '%$s%' OR c.nama_entitas LIKE '%$s%' OR doc.nomor_dokumen LIKE '%$s%')";
+        $where[] = "(h.nomor_aju LIKE '%$s%' OR h.nomor_daftar LIKE '%$s%' OR COALESCE(c.ent_5, c.ent_9, c.ent_10, c.ent_3, c.ent_7, '') LIKE '%$s%' OR doc.nomor_dokumen LIKE '%$s%')";
     }
 
     $whereSql = !empty($where) ? 'WHERE ' . implode(' AND ', $where) : '';
@@ -102,7 +108,10 @@ if ($action === 'list') {
         IFNULL(h.nomor_daftar, '-') AS nomor_daftar,
         IFNULL(h.tanggal_daftar, '-') AS tanggal_daftar,
         IFNULL(h.tanggal_pernyataan, '-') AS tanggal_pernyataan,
-        IFNULL(c.nama_entitas, IFNULL(h.nama_pernyataan, '-')) AS supplier_name,
+        CASE
+            WHEN h.kode_dokumen IN ('27', '27IN') THEN COALESCE(c.ent_9, c.ent_5, c.ent_3, c.ent_7, h.nama_pernyataan, '-')
+            ELSE COALESCE(c.ent_5, c.ent_9, c.ent_10, c.ent_8, c.ent_7, c.ent_3, h.nama_pernyataan, '-')
+        END AS supplier_name,
         IFNULL(doc.nomor_dokumen, '-') AS invoice_sj,
         IFNULL(h.kode_valuta, 'IDR') AS valuta,
         IFNULL(h.bruto, 0) AS bruto,
@@ -110,12 +119,20 @@ if ($action === 'list') {
         (SELECT COUNT(1) FROM bc_ceisa_barang b WHERE b.nomor_aju = h.nomor_aju) AS jml_barang,
         (SELECT COUNT(1) FROM bc_1ab2 inv WHERE inv.nomor_aju = h.nomor_aju) AS is_it_inv,
         (SELECT MAX(inv.TGL_PROSES) FROM bc_1ab2 inv WHERE inv.nomor_aju = h.nomor_aju) AS it_tgl_proses,
-        (SELECT MAX(inv.DOK) FROM bc_1ab2 inv WHERE inv.nomor_aju = h.nomor_aju) AS it_dok
+        (SELECT MAX(inv.DOK) FROM bc_1ab2 inv WHERE inv.nomor_aju = h.nomor_aju) AS it_dok,
+        (SELECT MAX(wr.bpb_source) FROM bc_wh_receipt_hdr wr WHERE wr.nomor_aju = h.nomor_aju) AS bpb_source
     FROM bc_ceisa_header h
     LEFT JOIN (
-        SELECT nomor_aju, MIN(nama_entitas) AS nama_entitas
-        FROM bc_ceisa_entitas 
-        WHERE kode_entitas IN ('3','7','8','PENGIRIM','PEMASOK','PENJUAL','5','9','1')
+        SELECT
+            nomor_aju,
+            MAX(CASE WHEN kode_entitas IN ('5','PEMASOK') AND TRIM(IFNULL(nama_entitas,'')) <> '' THEN nama_entitas END) AS ent_5,
+            MAX(CASE WHEN kode_entitas IN ('9','PENGIRIM') AND TRIM(IFNULL(nama_entitas,'')) <> '' THEN nama_entitas END) AS ent_9,
+            MAX(CASE WHEN kode_entitas IN ('10','PENJUAL') AND TRIM(IFNULL(nama_entitas,'')) <> '' THEN nama_entitas END) AS ent_10,
+            MAX(CASE WHEN kode_entitas = '8' AND TRIM(IFNULL(nama_entitas,'')) <> '' THEN nama_entitas END) AS ent_8,
+            MAX(CASE WHEN kode_entitas = '7' AND TRIM(IFNULL(nama_entitas,'')) <> '' THEN nama_entitas END) AS ent_7,
+            MAX(CASE WHEN kode_entitas = '3' AND TRIM(IFNULL(nama_entitas,'')) <> '' THEN nama_entitas END) AS ent_3
+        FROM bc_ceisa_entitas
+        WHERE kode_entitas IN ('5','PEMASOK','9','PENGIRIM','10','PENJUAL','8','7','3')
         GROUP BY nomor_aju
     ) c ON h.nomor_aju = c.nomor_aju
     LEFT JOIN (
@@ -127,7 +144,7 @@ if ($action === 'list') {
     LEFT JOIN (
         SELECT nomor_aju, MAX(nomor_respon) AS nomor_respon, MAX(keterangan) AS keterangan
         FROM bc_ceisa_respons 
-        WHERE kode_respon IN ('2003','2303','2703','4003','61103') OR keterangan LIKE '%SPPB%'
+        WHERE kode_respon IN ('2003','2303','2703','4003','61103','61203','61303') OR keterangan LIKE '%SPPB%'
         GROUP BY nomor_aju
     ) resp ON h.nomor_aju = resp.nomor_aju
     $whereSql
@@ -170,288 +187,7 @@ if ($action === 'list') {
     exit;
 }
 
-// 2. GET DETAIL BARANG & VERIFIKASI FISIK
-if ($action === 'detail_barang') {
-    header('Content-Type: application/json; charset=utf-8');
-    $nomor_aju = trim($_GET['nomor_aju'] ?? '');
-    if (empty($nomor_aju)) {
-        echo json_encode(['status' => 'ERROR', 'message' => 'Nomor AJU tidak boleh kosong.']);
-        exit;
-    }
-    $escAju = $koneksi->real_escape_string($nomor_aju);
-    $escCmp = $koneksi->real_escape_string($sessionCmpId);
-
-    // Ambil Header & Dokumen
-    $h = $koneksi->query("SELECT nomor_aju, kode_dokumen, nomor_daftar, tanggal_daftar, nama_pernyataan FROM bc_ceisa_header WHERE nomor_aju = '$escAju' LIMIT 1")->fetch_assoc();
-    $supplier = $koneksi->query("SELECT nama_entitas FROM bc_ceisa_entitas WHERE nomor_aju = '$escAju' AND kode_entitas IN ('3','7','8','PENGIRIM','PEMASOK','PENJUAL','5','9','1') LIMIT 1")->fetch_assoc()['nama_entitas'] ?? ($h['nama_pernyataan'] ?? '-');
-    $suggestedDok = $koneksi->query("SELECT nomor_dokumen FROM bc_ceisa_dokumen WHERE nomor_aju = '$escAju' AND kode_dokumen IN ('230','380','217') ORDER BY kode_dokumen ASC LIMIT 1")->fetch_assoc()['nomor_dokumen'] ?? ($h['nomor_daftar'] ?? '');
-
-    // Cek apakah sudah pernah diposting di bc_1ab2
-    $postedInfo = $koneksi->query("SELECT MAX(TGL_PROSES) AS tgl_proses, MAX(DOK) AS dok, COUNT(1) AS jml FROM bc_1ab2 WHERE nomor_aju = '$escAju'")->fetch_assoc();
-    $isPosted = !empty($postedInfo['jml']) && intval($postedInfo['jml']) > 0;
-
-    // Ambil Data Barang
-    $sql = "SELECT 
-        b.seri_barang,
-        b.kode_barang,
-        b.uraian,
-        IFNULL(b.jumlah_satuan, 0) AS jumlah_satuan,
-        IFNULL(b.kode_satuan, 'PCE') AS kode_satuan,
-        IFNULL(b.hs, '') AS pos_tarif,
-        IFNULL(b.harga_penyerahan, 0) AS harga_penyerahan,
-        IFNULL(b.cif, 0) AS cif,
-        IFNULL(b.netto, 0) AS netto,
-        IFNULL((SELECT klas FROM bc_material m WHERE (m.KODE_BARANG = b.kode_barang OR m.KODE_BARANG2 = b.kode_barang) AND (m.cmp_id = '$escCmp' OR m.cmp_id = '') ORDER BY (m.KODE_BARANG = b.kode_barang) DESC LIMIT 1), IFNULL(b.tipe, 'Raw Materials')) AS klas,
-        IFNULL((SELECT KODE_BARANG FROM bc_material m WHERE (m.KODE_BARANG = b.kode_barang OR m.KODE_BARANG2 = b.kode_barang) AND (m.cmp_id = '$escCmp' OR m.cmp_id = '') ORDER BY (m.KODE_BARANG = b.kode_barang) DESC LIMIT 1), b.kode_barang) AS kode_internal,
-        inv.SESUAI AS inv_sesuai,
-        inv.QTY_AKTUAL AS inv_qty_aktual,
-        inv.MEMO AS inv_memo
-    FROM bc_ceisa_barang b
-    LEFT JOIN bc_1ab2 inv ON b.nomor_aju = inv.nomor_aju AND b.seri_barang = inv.SERI_BARANG
-    WHERE b.nomor_aju = '$escAju'
-    ORDER BY b.seri_barang ASC";
-
-    $res = $koneksi->query($sql);
-    $rows = [];
-    $totQtyDok = 0;
-    $totQtyAktual = 0;
-    $totCif = 0;
-
-    if ($res) {
-        while ($r = $res->fetch_assoc()) {
-            $qtyDok = floatval($r['jumlah_satuan']);
-            $totQtyDok += $qtyDok;
-            $totCif += floatval($r['cif']);
-
-            if ($isPosted) {
-                $qtyAktual = floatval($r['inv_qty_aktual']);
-                $sesuai = $r['inv_sesuai'] ?: ($qtyAktual == $qtyDok ? 'Y' : 'N');
-                $memo = $r['inv_memo'] ?? '';
-            } else {
-                $qtyAktual = $qtyDok;
-                $sesuai = 'Y';
-                $memo = '';
-            }
-            $totQtyAktual += $qtyAktual;
-
-            $r['qty_dokumen'] = $qtyDok;
-            $r['qty_aktual']  = $qtyAktual;
-            $r['sesuai']      = $sesuai;
-            $r['memo']        = $memo;
-
-            $rows[] = $r;
-        }
-    }
-
-    echo json_encode([
-        'status'         => 'OK',
-        'nomor_aju'      => $nomor_aju,
-        'header'         => $h,
-        'supplier'       => $supplier,
-        'suggested_dok'  => $suggestedDok,
-        'is_posted'      => $isPosted,
-        'posted_info'    => [
-            'tgl_proses' => $postedInfo['tgl_proses'] ?? '',
-            'dok'        => $postedInfo['dok'] ?? ''
-        ],
-        'totals'         => [
-            'qty_dokumen' => $totQtyDok,
-            'qty_aktual'  => $totQtyAktual,
-            'cif'         => $totCif
-        ],
-        'data'           => $rows
-    ]);
-    exit;
-}
-
-// 3. KONFIRMASI PENERIMAAN WAREHOUSE & POSTING KE IT INVENTORY (bc_1ab2)
-if ($action === 'confirm_post') {
-    header('Content-Type: application/json; charset=utf-8');
-    $nomor_aju   = trim($_POST['nomor_aju'] ?? '');
-    $tgl_proses  = trim($_POST['tanggal_proses'] ?? date('Y-m-d'));
-    $dok         = trim($_POST['dok'] ?? '');
-    $itemsJson   = $_POST['items'] ?? '[]';
-    $items       = json_decode($itemsJson, true);
-
-    if (empty($nomor_aju)) {
-        echo json_encode(['status' => 'ERROR', 'message' => 'Nomor AJU tidak boleh kosong.']);
-        exit;
-    }
-    if (empty($tgl_proses)) {
-        echo json_encode(['status' => 'ERROR', 'message' => 'Tanggal Aktual Masuk (TANGGAL_PROSES) wajib diisi.']);
-        exit;
-    }
-    if (empty($dok)) {
-        echo json_encode(['status' => 'ERROR', 'message' => 'Nomor BUKTI Pemasukan / Surat Jalan (DOK) wajib diisi.']);
-        exit;
-    }
-    if (!is_array($items) || empty($items)) {
-        echo json_encode(['status' => 'ERROR', 'message' => 'Daftar rincian barang kosong.']);
-        exit;
-    }
-
-    $escAju = $koneksi->real_escape_string($nomor_aju);
-
-    // Cek apakah sudah terposting
-    $chk = $koneksi->query("SELECT COUNT(1) FROM bc_1ab2 WHERE nomor_aju = '$escAju'")->fetch_row()[0] ?? 0;
-    if ($chk > 0) {
-        echo json_encode(['status' => 'ERROR', 'message' => "Dokumen AJU $nomor_aju sudah terposting di IT Inventory!"]);
-        exit;
-    }
-
-    // Ambil data header
-    $h = $koneksi->query("SELECT * FROM bc_ceisa_header WHERE nomor_aju = '$escAju' LIMIT 1")->fetch_assoc();
-    if (!$h) {
-        echo json_encode(['status' => 'ERROR', 'message' => "Dokumen AJU $nomor_aju tidak ditemukan di staging header."]);
-        exit;
-    }
-
-    $docCmp = !empty($h['cmp_id']) ? $h['cmp_id'] : $sessionCmpId;
-    $kodeBc = $h['kode_dokumen'] ?? '23';
-    $noDaftar = $h['nomor_daftar'] ?? '-';
-    $tglDaftar = $h['tanggal_daftar'] ?? '-';
-
-    // Ambil supplier & invoice
-    $supplier = $koneksi->query("SELECT nama_entitas FROM bc_ceisa_entitas WHERE nomor_aju = '$escAju' AND kode_entitas IN ('3','7','8','PENGIRIM','PEMASOK','PENJUAL','5','9','1') LIMIT 1")->fetch_assoc()['nama_entitas'] ?? ($h['nama_pernyataan'] ?? 'PEMASOK');
-    $invoice  = $koneksi->query("SELECT nomor_dokumen FROM bc_ceisa_dokumen WHERE nomor_aju = '$escAju' AND kode_dokumen IN ('380','217') LIMIT 1")->fetch_assoc()['nomor_dokumen'] ?? '';
-    $sj       = $koneksi->query("SELECT nomor_dokumen FROM bc_ceisa_dokumen WHERE nomor_aju = '$escAju' AND kode_dokumen = '230' LIMIT 1")->fetch_assoc()['nomor_dokumen'] ?? '';
-
-    // Ambil master barang pabean
-    $qBrg = $koneksi->query("SELECT * FROM bc_ceisa_barang WHERE nomor_aju = '$escAju'");
-    $mapBrg = [];
-    if ($qBrg) {
-        while ($b = $qBrg->fetch_assoc()) {
-            $mapBrg[$b['seri_barang']] = $b;
-        }
-    }
-
-    $koneksi->begin_transaction();
-    try {
-        $stmtInsert = $koneksi->prepare("
-            INSERT INTO bc_1ab2 (
-                cmp_id, BC, NOMOR_DAFTAR, TANGGAL_DAFTAR, NO_BUKTI, TGL_BUKTI, NAMA_BS,
-                KODE_BARANG, POS_TARIF, URAIAN, KLAS, UNIT, QTY, KURS, NILAI, AB, ID_HEADER,
-                SJ, INVOICE, FAKTUR, NOMOR_AJU, SERI_BARANG, HARGA_PENYERAHAN, CIF, NETTO,
-                SESUAI, QTY_AKTUAL, MEMO, DOK, TGL_PROSES, CRT_DT, CRT_USER, GROSS
-            ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, NOW(), ?, ?
-            )
-        ");
-
-        if (!$stmtInsert) {
-            throw new Exception("Prepare failed: " . $koneksi->error);
-        }
-
-        $postedItems = 0;
-        $currentUser = $_SESSION['user_id'] ?? ($_SESSION['username'] ?? 'WAREHOUSE');
-
-        foreach ($items as $it) {
-            $seri = intval($it['seri_barang'] ?? 0);
-            if (!isset($mapBrg[$seri])) continue;
-            $b = $mapBrg[$seri];
-
-            $qtyDok = floatval($b['jumlah_satuan'] ?? 0);
-            $qtyAkt = floatval($it['qty_aktual'] ?? $qtyDok);
-            $sesuai = ($it['sesuai'] === 'Y' || ($qtyAkt == $qtyDok && empty($it['memo']))) ? 'Y' : 'N';
-            $memo   = trim((string)($it['memo'] ?? ''));
-
-            // Validasi wajib memo jika beda
-            if ($qtyAkt != $qtyDok && empty($memo)) {
-                throw new Exception("Baris #$seri (Kode: {$b['kode_barang']}) memiliki selisih fisik ({$qtyAkt} vs {$qtyDok}), kolom MEMO wajib diisi alasan selisih!");
-            }
-
-            // Ambil klasifikasi & kode internal material (mendukung auto-mapping via KODE_BARANG2)
-            $escKode = $koneksi->real_escape_string($b['kode_barang']);
-            $matRow = $koneksi->query("SELECT KODE_BARANG, KLAS FROM bc_material WHERE (KODE_BARANG = '$escKode' OR KODE_BARANG2 = '$escKode') AND (cmp_id = '$docCmp' OR cmp_id = '') ORDER BY (KODE_BARANG = '$escKode') DESC LIMIT 1")->fetch_assoc();
-            $finalKodeBarang = !empty($matRow['KODE_BARANG']) ? $matRow['KODE_BARANG'] : $b['kode_barang'];
-            $klas = $matRow['KLAS'] ?? ($b['tipe'] ?: 'Raw Materials');
-
-            $hs = $b['pos_tarif'] ?: ($b['hs'] ?? '');
-            $satuan = $b['kode_satuan'] ?: 'PCE';
-            $valuta = $h['kode_valuta'] ?: 'IDR';
-            $cif = floatval($b['cif'] ?? 0);
-            $fob = floatval($b['fob'] ?? 0);
-            $hargaPenyerahan = floatval($b['harga_penyerahan'] ?? 0);
-            if ($valuta !== 'IDR') {
-                $nilai = ($cif > 0) ? $cif : (($fob > 0) ? $fob : $hargaPenyerahan);
-                if ($hargaPenyerahan <= 0) {
-                    $ndpbm = floatval($h['ndpbm'] ?? 1);
-                    if ($ndpbm <= 0) $ndpbm = 1;
-                    $hargaPenyerahan = $nilai * $ndpbm;
-                }
-            } else {
-                $nilai = ($hargaPenyerahan > 0) ? $hargaPenyerahan : ($cif > 0 ? $cif : 0);
-            }
-            $ab     = 'A'; // Incoming = Pemasukan (1A)
-            $noBukti = !empty($invoice) ? $invoice : (!empty($sj) ? $sj : $noDaftar);
-            $tglBukti = $h['tanggal_pernyataan'] ?: ($h['tanggal_daftar'] ?: date('Y-m-d'));
-            $faktur = '';
-            $netto = floatval($b['netto'] ?? 0);
-            $gross = floatval($b['bruto'] ?: ($h['bruto'] ?: $netto));
-
-            $stmtInsert->bind_param(
-                "ssssssssssssdsssssssiddssssssssd",
-                $docCmp, $kodeBc, $noDaftar, $tglDaftar, $noBukti, $tglBukti, $supplier,
-                $finalKodeBarang, $hs, $b['uraian'], $klas, $satuan, $qtyDok, $valuta, $nilai, $ab, $nomor_aju,
-                $sj, $invoice, $faktur, $nomor_aju, $seri, $hargaPenyerahan, $cif, $netto,
-                $sesuai, $qtyAkt, $memo, $dok, $tgl_proses, $currentUser, $gross
-            );
-
-            if (!$stmtInsert->execute()) {
-                throw new Exception("Execute insert error item #$seri: " . $stmtInsert->error);
-            }
-            $postedItems++;
-        }
-        $stmtInsert->close();
-
-        // Update bc_ceisa_aju_posted
-        $koneksi->query("INSERT INTO bc_ceisa_aju_posted (cmp_id, nomor_aju, waktu, bc, nomor_daftar, tanggal_daftar) 
-                         VALUES ('$docCmp', '$escAju', NOW(), '$kodeBc', '$noDaftar', '$tglDaftar')
-                         ON DUPLICATE KEY UPDATE waktu = NOW(), nomor_daftar = VALUES(nomor_daftar), tanggal_daftar = VALUES(tanggal_daftar)");
-
-        $koneksi->commit();
-        echo json_encode([
-            'status'  => 'OK',
-            'message' => "Berhasil mengonfirmasi penerimaan barang dan memposting $postedItems item ke IT Inventory (1A - Pemasukan)!"
-        ]);
-    } catch (Exception $e) {
-        $koneksi->rollback();
-        echo json_encode(['status' => 'ERROR', 'message' => $e->getMessage()]);
-    }
-    exit;
-}
-
-// 4. BATALKAN POSTING WAREHOUSE (UNPOSTING)
-if ($action === 'unpost_it_inv') {
-    header('Content-Type: application/json; charset=utf-8');
-    $nomor_aju = trim($_POST['nomor_aju'] ?? '');
-    if (empty($nomor_aju)) {
-        echo json_encode(['status' => 'ERROR', 'message' => 'Nomor AJU tidak boleh kosong.']);
-        exit;
-    }
-    $escAju = $koneksi->real_escape_string($nomor_aju);
-
-    $koneksi->begin_transaction();
-    try {
-        // Hapus dari bc_1ab2
-        $del = $koneksi->query("DELETE FROM bc_1ab2 WHERE nomor_aju = '$escAju'");
-        if (!$del) {
-            throw new Exception("Gagal menghapus data dari bc_1ab2: " . $koneksi->error);
-        }
-        $koneksi->commit();
-        echo json_encode([
-            'status'  => 'OK',
-            'message' => "Posting IT Inventory untuk nomor AJU $nomor_aju berhasil dibatalkan. Dokumen sekarang siap diverifikasi ulang."
-        ]);
-    } catch (Exception $e) {
-        $koneksi->rollback();
-        echo json_encode(['status' => 'ERROR', 'message' => $e->getMessage()]);
-    }
-    exit;
-}
+// Actions detail_barang, confirm_post, unpost_it_inv, generate_bpb_no, search_master_barang, search_winline_idn & print_receipt ditangani oleh includes/warehouse_incoming_helper.php
 
 // 5. DETAIL TAB: DOKUMEN LAMPIRAN, STATUS, RESPON
 if ($action === 'detail_tab') {
@@ -970,7 +706,9 @@ if ($action === 'detail_tab') {
                                 <?php if (isWhDocPermitted('40')): ?><option value="40">BC 4.0 (Pemasukan TLDDP)</option><?php endif; ?>
                                 <?php if (isWhDocPermitted('262')): ?><option value="262">BC 2.6.2 (Subkon Masuk)</option><?php endif; ?>
                                 <?php if (isWhDocPermitted('27')): ?><option value="27">BC 2.7 (TPB ke TPB IN)</option><?php endif; ?>
-                                <?php if (isWhDocPermitted('611')): ?><option value="611">PPKEK 6.1.1 (Pemasukan KEK)</option><?php endif; ?>
+                                <?php if (isWhDocPermitted('611')): ?><option value="611">PPKEK 6.1.1 (Pemasukan KEK Luar Negeri)</option><?php endif; ?>
+                                <?php if (isWhDocPermitted('612')): ?><option value="612">PPKEK 6.1.2 (Pemasukan KEK TPB/Bebas)</option><?php endif; ?>
+                                <?php if (isWhDocPermitted('613')): ?><option value="613">PPKEK 6.1.3 (Pemasukan KEK Lokal)</option><?php endif; ?>
                                 <?php if (isWhDocPermitted('20')): ?><option value="20">BC 2.0 (Impor PIB)</option><?php endif; ?>
                                 <?php if (isWhDocPermitted('16')): ?><option value="16">BC 1.6 (Pemasukan PLB)</option><?php endif; ?>
                                 <?php if (isWhDocPermitted('28')): ?><option value="28">BC 2.8 (Impor PLB)</option><?php endif; ?>
@@ -1060,6 +798,9 @@ if ($action === 'detail_tab') {
                             <span class="ant-tag ant-tag-yellow" id="badgePostedInfo" style="font-weight:600;">
                                 <i class="fa-solid fa-check"></i> Sudah Masuk IT Inventory
                             </span>
+                            <button type="button" class="ant-btn ant-btn-sm ant-btn-primary" onclick="printReceipt()" title="Cetak Bukti Penerimaan Barang (BPB) beserta TTD Penerima & Approval">
+                                <i class="fa-solid fa-print"></i> Cetak Bukti Penerimaan
+                            </button>
                             <button type="button" class="ant-btn ant-btn-sm ant-btn-warning" onclick="unpostItInventory()" title="Batalkan posting untuk revisi data fisik">
                                 <i class="fa-solid fa-rotate-left"></i> Batalkan Konfirmasi
                             </button>
@@ -1090,6 +831,7 @@ if ($action === 'detail_tab') {
                 <div class="ant-card-body">
                     <!-- Tab Panel 1: Verifikasi Barang Fisik -->
                     <div class="tab-panel active" id="panel-barang">
+                        <div id="masterValidationBanner" style="display:none; margin-bottom:4px; padding:5px 8px; border-radius:3px; background:#fff2f0; border:1px solid #ffccc7; color:#cf1322; font-size:10px; font-weight:600; align-items:center; justify-content:space-between; gap:8px;"></div>
                         <div class="table-scroll">
                             <table class="excel-grid" id="dtlTableBarang">
                                 <thead>
@@ -1265,7 +1007,8 @@ if ($action === 'detail_tab') {
 
                 let statusBadge = '';
                 if (isInv) {
-                    statusBadge = `<span class="ant-tag ant-tag-yellow"><i class="fa-solid fa-check"></i> Sudah Masuk IT Inv</span>`;
+                    const dokLabel = r.it_dok ? ` <code style="font-size:9px; color:#0958d9;">${escapeHtml(r.it_dok)}</code>` : '';
+                    statusBadge = `<span class="ant-tag ant-tag-yellow"><i class="fa-solid fa-check"></i> Masuk IT Inv</span>${dokLabel} <button type="button" class="ant-btn ant-btn-sm" style="height:17px; padding:0 4px; margin-left:2px;" title="Cetak Bukti Penerimaan Barang" onclick="event.stopPropagation(); printReceipt('${escapeJs(aju)}')"><i class="fa-solid fa-print" style="color:#0958d9;"></i></button>`;
                 } else if (hasDaftar) {
                     statusBadge = `<span class="ant-tag ant-tag-orange"><i class="fa-solid fa-triangle-exclamation"></i> Belum Masuk IT Inv</span>`;
                 } else {
@@ -1327,7 +1070,9 @@ if ($action === 'detail_tab') {
                     if (isDocPosted) {
                         document.getElementById('actionUnposted').style.display = 'none';
                         document.getElementById('actionPosted').style.display = 'flex';
-                        document.getElementById('badgePostedInfo').innerHTML = `<i class="fa-solid fa-check"></i> Sudah Masuk IT Inv (Tgl: ${escapeHtml(result.posted_info.tgl_proses || '-')} | Dok: ${escapeHtml(result.posted_info.dok || '-')})`;
+                        const srcTxt = result.posted_info.bpb_source === 'WINLINE_IDN' ? 'IDN Winline' : (result.posted_info.bpb_source === 'AUTO_BPB' ? 'Auto BPB' : 'BPB');
+                        const picTxt = result.posted_info.penerima ? ` | Penerima: ${escapeHtml(result.posted_info.penerima)}` : '';
+                        document.getElementById('badgePostedInfo').innerHTML = `<i class="fa-solid fa-check"></i> Masuk IT Inv (${srcTxt}: <b>${escapeHtml(result.posted_info.dok || '-')}</b> | Tgl: ${escapeHtml(result.posted_info.tgl_proses || '-')}${picTxt})`;
                     } else {
                         document.getElementById('actionUnposted').style.display = 'flex';
                         document.getElementById('actionPosted').style.display = 'none';
@@ -1342,7 +1087,94 @@ if ($action === 'detail_tab') {
             }
         }
 
-        // 3. Render Barang Table (with QTY_AKTUAL, SESUAI, MEMO)
+        // 3. Render Barang Table (with QTY_AKTUAL, SESUAI, MEMO & Validasi Master Barang)
+        function printReceipt(targetAju) {
+            const aju = targetAju || activeAju;
+            if (!aju) return;
+            window.open(`warehouse_incoming.php?action=print_receipt&nomor_aju=${encodeURIComponent(aju)}&cmp_id=${encodeURIComponent(cmpId)}`, '_blank');
+        }
+
+        async function applyMasterHint(seri, masterKode) {
+            const item = activeItems.find(i => parseInt(i.seri_barang) === seri);
+            if (!item) return;
+            const res = await fetch(`warehouse_incoming.php?action=search_master_barang&cmp_id=${encodeURIComponent(activeDocData?.doc_cmp || cmpId)}&q=${encodeURIComponent(masterKode)}`);
+            const json = await res.json();
+            const found = (json.data || []).find(m => m.KODE_BARANG.toUpperCase() === masterKode.toUpperCase());
+            if (found) {
+                item.mapped_kode_barang = found.KODE_BARANG;
+                item.kode_internal = found.KODE_BARANG;
+                item.klas = found.KLAS || item.klas;
+                item.master_satuan = found.KODE_SATUAN || item.kode_satuan;
+                item.master_valid = true;
+                item.master_status = 'MAPPED';
+                item.unit_match = (!item.master_satuan || item.master_satuan === (item.kode_satuan || '').toUpperCase());
+                renderBarangTable();
+            }
+        }
+
+        async function openMasterPicker(seri) {
+            const item = activeItems.find(i => parseInt(i.seri_barang) === seri);
+            if (!item) return;
+            const docCmp = activeDocData?.doc_cmp || cmpId;
+            const initQ = (!item.kode_barang || ['-', '.', '0'].includes(item.kode_barang.trim())) ? (item.uraian || '').split(' ').slice(0, 2).join(' ') : item.kode_barang;
+
+            await Swal.fire({
+                title: `<span style="font-size:14px;"><i class="fa-solid fa-magnifying-glass" style="color:#1677ff;"></i> Pilih Kode Standar Master Barang (Baris #${seri})</span>`,
+                width: 680,
+                html: `
+                    <div style="text-align:left; font-size:11px; margin-bottom:8px; padding:6px 8px; background:#f8fafc; border:1px solid #e2e8f0; border-radius:4px;">
+                        <div>Item CEISA: <b>${escapeHtml(item.kode_barang || '(kosong)')}</b> &mdash; ${escapeHtml(item.uraian)}</div>
+                        <div style="color:#64748b;">Satuan CEISA: <b>${escapeHtml(item.kode_satuan)}</b></div>
+                    </div>
+                    <div style="display:flex; gap:6px; margin-bottom:8px;">
+                        <input type="text" id="mpSearchInput" class="filter-control" style="flex:1; height:28px;" value="${escapeHtml(initQ)}" placeholder="Cari KODE_BARANG atau URAIAN di bc_material...">
+                        <button type="button" id="mpSearchBtn" class="ant-btn ant-btn-primary" style="height:28px;"><i class="fa-solid fa-magnifying-glass"></i> Cari</button>
+                    </div>
+                    <div id="mpResults" style="max-height:280px; overflow:auto; border:1px solid #e2e8f0; border-radius:4px; text-align:left; font-size:10.5px;"></div>
+                `,
+                showConfirmButton: false,
+                showCancelButton: true,
+                cancelButtonText: 'Tutup',
+                didOpen: () => {
+                    const inp = document.getElementById('mpSearchInput');
+                    const btn = document.getElementById('mpSearchBtn');
+                    const box = document.getElementById('mpResults');
+                    const doSearch = async () => {
+                        box.innerHTML = '<div style="padding:14px; text-align:center; color:#64748b;"><i class="fa-solid fa-spinner fa-spin"></i> Mencari Master Barang...</div>';
+                        const res = await fetch(`warehouse_incoming.php?action=search_master_barang&cmp_id=${encodeURIComponent(docCmp)}&q=${encodeURIComponent(inp.value.trim())}`);
+                        const json = await res.json();
+                        const list = json.data || [];
+                        if (!list.length) {
+                            box.innerHTML = '<div style="padding:14px; text-align:center; color:#cf1322;">Tidak ditemukan di Master Barang (bc_material). Silakan daftarkan kode standar pada menu Master Barang terlebih dahulu.</div>';
+                            return;
+                        }
+                        let h = '<table class="excel-grid"><thead><tr><th>Kode Standar</th><th>Uraian Master</th><th>Sat</th><th>Klasifikasi</th><th style="width:70px;">Pilih</th></tr></thead><tbody>';
+                        list.forEach(m => {
+                            h += `<tr><td><b style="font-family:monospace; color:#0958d9;">${escapeHtml(m.KODE_BARANG)}</b></td><td>${escapeHtml(m.URAIAN)}</td><td style="text-align:center;">${escapeHtml(m.KODE_SATUAN)}</td><td><span class="ant-tag ant-tag-blue">${escapeHtml(m.KLAS)}</span></td><td style="text-align:center;"><button type="button" class="ant-btn ant-btn-sm ant-btn-primary pick-mat-btn" data-code="${escapeHtml(m.KODE_BARANG)}" data-klas="${escapeHtml(m.KLAS)}" data-sat="${escapeHtml(m.KODE_SATUAN)}">Pilih</button></td></tr>`;
+                        });
+                        h += '</tbody></table>';
+                        box.innerHTML = h;
+                        box.querySelectorAll('.pick-mat-btn').forEach(b => {
+                            b.addEventListener('click', () => {
+                                item.mapped_kode_barang = b.dataset.code;
+                                item.kode_internal = b.dataset.code;
+                                item.klas = b.dataset.klas || item.klas;
+                                item.master_satuan = b.dataset.sat || item.kode_satuan;
+                                item.master_valid = true;
+                                item.master_status = 'MAPPED';
+                                item.unit_match = (!item.master_satuan || item.master_satuan === (item.kode_satuan || '').toUpperCase());
+                                renderBarangTable();
+                                Swal.close();
+                            });
+                        });
+                    };
+                    btn.addEventListener('click', doSearch);
+                    inp.addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
+                    doSearch();
+                }
+            });
+        }
+
         function renderBarangTable() {
             const tbody = document.getElementById('dtlTbodyBarang');
             if (!activeItems || activeItems.length === 0) {
@@ -1378,11 +1210,30 @@ if ($action === 'detail_tab') {
 
                 const memoRequiredClass = (hasDiff && !memo.trim()) ? 'required-empty' : '';
                 const disabledAttr = isDocPosted ? 'disabled' : '';
+                const isValidMaster = (b.master_valid === true || b.master_valid === 1);
+                const dispKode = (b.mapped_kode_barang || b.kode_internal || b.kode_barang || '-');
+                let masterBadge = '';
+                if (isValidMaster) {
+                    if (b.master_status === 'MAPPED') {
+                        masterBadge = `<div><span class="ant-tag ant-tag-blue" title="Dimapping dari kode CEISA: ${escapeHtml(b.kode_barang)}">⇄ Mapped Master</span>${!isDocPosted ? ` <button type="button" class="ant-btn ant-btn-sm" style="height:16px;padding:0 4px;font-size:8.5px;" onclick="openMasterPicker(${seri})">Ubah</button>` : ''}</div>`;
+                    } else if (b.master_status === 'ALIAS') {
+                        masterBadge = `<div><span class="ant-tag ant-tag-blue" title="Alias KODE_BARANG2 (${escapeHtml(b.kode_barang)})">⇄ Alias → ${escapeHtml(b.kode_internal)}</span></div>`;
+                    } else {
+                        masterBadge = `<div><span class="ant-tag ant-tag-green" title="Kode sesuai Master Barang">✓ Master OK</span></div>`;
+                    }
+                    if (b.unit_match === false && b.master_satuan) {
+                        masterBadge += `<div><span class="ant-tag ant-tag-orange" style="font-size:8.5px;">Sat Master: ${escapeHtml(b.master_satuan)}</span></div>`;
+                    }
+                } else {
+                    const hintBtn = b.uraian_hint_kode ? ` <button type="button" class="ant-btn ant-btn-sm ant-btn-primary" style="height:17px;padding:0 4px;font-size:8.5px;" onclick="applyMasterHint(${seri}, '${escapeJs(b.uraian_hint_kode)}')">Pakai ${escapeHtml(b.uraian_hint_kode)}</button>` : '';
+                    masterBadge = `<div style="margin-top:2px;"><span class="ant-tag ant-tag-red" title="Kode barang tidak terdaftar di Master Barang (bc_material)">✕ Tidak Ada di Master</span></div>` + (!isDocPosted ? `<div style="margin-top:2px; display:flex; gap:3px; flex-wrap:wrap;"><button type="button" class="ant-btn ant-btn-sm" style="height:17px;padding:0 5px;font-size:8.5px;border-color:#ff4d4f;color:#cf1322;" onclick="openMasterPicker(${seri})"><i class="fa-solid fa-magnifying-glass"></i> Pilih Kode Master</button>${hintBtn}</div>` : '');
+                }
+                const rowInvalidStyle = (!isValidMaster && !isDocPosted) ? 'background:rgba(255,77,79,0.06);' : '';
 
                 html += `
-                    <tr>
+                    <tr style="${rowInvalidStyle}">
                         <td style="text-align:center; color:var(--text-muted);">${seri}</td>
-                        <td><strong style="color:var(--primary); font-family:monospace;">${escapeHtml(b.kode_barang)}</strong></td>
+                        <td><strong style="color:${isValidMaster ? 'var(--primary)' : '#cf1322'}; font-family:monospace;">${escapeHtml(dispKode)}</strong>${b.mapped_kode_barang && b.kode_barang && b.mapped_kode_barang !== b.kode_barang ? `<div style="font-size:8.5px;color:var(--text-muted);">CEISA: ${escapeHtml(b.kode_barang)}</div>` : ''}${masterBadge}</td>
                         <td title="${escapeHtml(b.uraian)}">${escapeHtml(b.uraian)}</td>
                         <td style="text-align:center;"><span class="ant-tag">${escapeHtml(b.kode_satuan)}</span></td>
                         <td style="text-align:right; font-weight:700;">${qtyDok.toLocaleString(undefined, {minimumFractionDigits:2})}</td>
@@ -1407,6 +1258,18 @@ if ($action === 'detail_tab') {
             document.getElementById('sumQtyDok').textContent = totQtyDok.toLocaleString(undefined, {minimumFractionDigits:2});
             document.getElementById('sumQtyAkt').textContent = totQtyAkt.toLocaleString(undefined, {minimumFractionDigits:2});
             document.getElementById('sumCif').textContent = totCif.toLocaleString(undefined, {minimumFractionDigits:2});
+
+            const invalidList = activeItems.filter(it => !(it.master_valid === true || it.master_valid === 1));
+            const bannerEl = document.getElementById('masterValidationBanner');
+            if (bannerEl) {
+                if (!isDocPosted && invalidList.length > 0) {
+                    bannerEl.style.display = 'flex';
+                    bannerEl.innerHTML = `<span><i class="fa-solid fa-triangle-exclamation"></i> VALIDASI MASTER BARANG: Terdapat <b>${invalidList.length} item</b> yang KODE BARANG-nya belum sesuai kode standar di Master Barang (<code>bc_material</code>). Posting dikunci sampai kode dipetakan / didaftarkan ke Master Barang.</span><button type="button" class="ant-btn ant-btn-sm" style="border-color:#ff4d4f; color:#cf1322;" onclick="openMasterPicker(${parseInt(invalidList[0].seri_barang)})">Mapping Item #${invalidList[0].seri_barang}</button>`;
+                } else {
+                    bannerEl.style.display = 'none';
+                    bannerEl.innerHTML = '';
+                }
+            }
 
             const selisihEl = document.getElementById('sumSelisih');
             if (selisihCount === 0) {
@@ -1480,14 +1343,51 @@ if ($action === 'detail_tab') {
             });
         }
 
-        // 4. Konfirmasi Penerimaan Dialog & Posting
+        // 4. Konfirmasi Penerimaan Dialog & Posting (IDN Winline / Auto BPB + Validasi Master + TTD Penerima & Approval)
+        let activeEmployeesCache = null;
+        let activeEmployeesOnline = false;
+
+        async function loadActiveEmployees() {
+            if (Array.isArray(activeEmployeesCache) && activeEmployeesCache.length > 0 && activeEmployeesOnline) {
+                return activeEmployeesCache;
+            }
+            try {
+                const res = await fetch('warehouse_incoming.php?action=list_active_employees');
+                const json = await res.json();
+                if (json.status === 'OK' && Array.isArray(json.data)) {
+                    activeEmployeesCache = json.data;
+                    activeEmployeesOnline = true;
+                    return activeEmployeesCache;
+                }
+            } catch (e) {
+                console.warn('FRAMASDB active employees fetch error:', e);
+            }
+            activeEmployeesCache = activeEmployeesCache || [];
+            activeEmployeesOnline = false;
+            return activeEmployeesCache;
+        }
+
         async function openConfirmModal() {
             if (!activeAju || !activeDocData) {
                 Swal.fire('Peringatan', 'Silakan pilih dokumen terlebih dahulu.', 'warning');
                 return;
             }
 
-            // Validasi: Cek apakah ada item beda yang kolom memo-nya kosong
+            // 4A. Validasi Ketat Master Barang
+            const invalidItems = activeItems.filter(it => !(it.master_valid === true || it.master_valid === 1));
+            if (invalidItems.length > 0) {
+                const listHtml = invalidItems.slice(0, 6).map(it =>
+                    `<li>Baris <b>#${it.seri_barang}</b>: Kode <code>${escapeHtml(it.kode_barang || '(kosong)')}</code> &mdash; ${escapeHtml(it.uraian)}</li>`
+                ).join('');
+                Swal.fire({
+                    icon: 'error',
+                    title: 'Validasi Kode Barang Gagal!',
+                    html: `<div style="text-align:left; font-size:11.5px;">Terdapat <b>${invalidItems.length} item</b> yang tidak sesuai kode standar di <b>Master Barang (bc_material)</b>:<ul style="margin:6px 0 8px 18px;">${listHtml}</ul>Silakan klik tombol <b>"Pilih Kode Master"</b> pada baris yang merah di tabel rincian barang, atau daftarkan kode standar terlebih dahulu di menu Master Barang.</div>`
+                });
+                return;
+            }
+
+            // 4B. Validasi Memo Wajib jika Qty selisih
             let invalidItem = null;
             activeItems.forEach(it => {
                 const qtyDok = parseFloat(it.qty_dokumen || it.jumlah_satuan || 0);
@@ -1496,42 +1396,125 @@ if ($action === 'detail_tab') {
                     invalidItem = it;
                 }
             });
-
             if (invalidItem) {
                 Swal.fire({
                     icon: 'warning',
                     title: 'Memo Wajib Diisi!',
-                    html: `Baris <b>#${invalidItem.seri_barang}</b> (Kode: <code>${escapeHtml(invalidItem.kode_barang)}</code>) memiliki selisih antara Qty Aktual (${invalidItem.qty_aktual}) vs Dokumen (${invalidItem.jumlah_satuan}), namun kolom <b>MEMO</b> masih kosong.<br><br>Silakan isi alasan selisih fisik terlebih dahulu!`
+                    html: `Baris <b>#${invalidItem.seri_barang}</b> (Kode: <code>${escapeHtml(invalidItem.mapped_kode_barang || invalidItem.kode_barang)}</code>) memiliki selisih antara Qty Aktual (${invalidItem.qty_aktual}) vs Dokumen (${invalidItem.jumlah_satuan}), namun kolom <b>MEMO</b> masih kosong.<br><br>Silakan isi alasan selisih fisik terlebih dahulu!`
                 });
                 return;
             }
 
+            const empList = await loadActiveEmployees();
+            const empOnline = activeEmployeesOnline && empList.length > 0;
             const today = new Date().toISOString().split('T')[0];
-            const defaultDok = activeDocData.suggested_dok || '';
+            const idnList = activeDocData.idn_candidates || [];
+            const bestIdn = activeDocData.best_idn || '';
+            const autoBpbNo = activeDocData.auto_bpb_no || '';
+            const defaultDok = activeDocData.suggested_dok || autoBpbNo;
+            const initialSource = bestIdn ? 'WINLINE_IDN' : 'AUTO_BPB';
+
+            const rawDefPenerima = (activeDocData.default_penerima || '').trim();
+            const matchedDefaultEmp = empOnline
+                ? empList.find(e => e.emp_nm.toUpperCase() === rawDefPenerima.toUpperCase())
+                : null;
+            const defPenerima = matchedDefaultEmp ? matchedDefaultEmp.emp_nm : (empOnline ? '' : rawDefPenerima);
+            const defPenerimaSec = matchedDefaultEmp ? matchedDefaultEmp.sec_desc : '';
+
+            const empStatusPill = empOnline
+                ? `<span style="font-size:9px; color:#237804; background:#f6ffed; border:1px solid #b7eb8f; padding:1px 6px; border-radius:999px; font-weight:600;"><i class="fa-solid fa-database"></i> FRAMASDB Active (${empList.length})</span>`
+                : `<span style="font-size:9px; color:#d46b08; background:#fff7e6; border:1px solid #ffd591; padding:1px 6px; border-radius:999px; font-weight:600;">SQL Server Offline (Manual)</span>`;
+            const approvalDatalistOpts = empOnline
+                ? empList.map(e => `<option value="${escapeHtml(e.emp_nm)}">${escapeHtml(e.sec_desc)}</option>`).join('')
+                : '';
+
+            let idnNoticeHtml = '';
+            if (bestIdn) {
+                const opts = idnList.map(c =>
+                    `<option value="${escapeHtml(c.dn_no)}" ${c.dn_no === bestIdn ? 'selected' : ''}>${escapeHtml(c.dn_no)} (${escapeHtml(c.idn_dt)} | ${escapeHtml(c.reason)} | Qty ${c.total_qty})</option>`
+                ).join('');
+                idnNoticeHtml = `
+                    <div style="background:#f6ffed; border:1px solid #b7eb8f; color:#237804; padding:6px 8px; border-radius:4px; font-size:10px; margin-bottom:6px;">
+                        <i class="fa-solid fa-circle-check"></i> <b>Ditemukan IDN di Winline ERP!</b> Silakan gunakan nomor IDN berikut atau ubah bila perlu:
+                        <select id="swal_idn_select" class="filter-control" style="width:100%; height:24px; margin-top:4px;">${opts}<option value="__AUTO_BPB__">-- Generate Nomor BPB Otomatis (${escapeHtml(autoBpbNo)}) --</option></select>
+                    </div>`;
+            } else {
+                const msgConn = activeDocData.idn_connected ? 'Belum ditemukan nomor IDN yang cocok di Winline ERP untuk pengiriman ini.' : 'Koneksi Winline ERP sedang tidak aktif.';
+                idnNoticeHtml = `
+                    <div style="background:#e6f4ff; border:1px solid #91caff; color:#0958d9; padding:6px 8px; border-radius:4px; font-size:10px; margin-bottom:6px; display:flex; align-items:center; justify-content:space-between; gap:6px;">
+                        <span><i class="fa-solid fa-wand-magic-sparkles"></i> ${msgConn} Sistem membuat <b>Nomor Bukti Penerimaan Otomatis (BPB Framas)</b>.</span>
+                        <button type="button" id="btnSearchManualIdn" class="ant-btn ant-btn-sm" style="height:20px; border-color:#1677ff; color:#0958d9;">Cari IDN</button>
+                    </div>`;
+            }
 
             const { value: formValues } = await Swal.fire({
-                title: '<span style="font-size:15px; font-weight:700;"><i class="fa-solid fa-boxes-packing" style="color:#52c41a;"></i> Konfirmasi Penerimaan Barang Masuk (IT Inventory 1A)</span>',
+                title: '<span style="font-size:15px; font-weight:700;"><i class="fa-solid fa-boxes-packing" style="color:#52c41a;"></i> Konfirmasi Penerimaan Barang &amp; Bukti Penerimaan Framas</span>',
+                width: 600,
                 html: `
-                    <div style="font-size:11px; text-align:left; background:var(--bg-filter); border:1px solid var(--border-color); padding:10px; border-radius:4px; margin-bottom:12px;">
-                        <div>Nomor AJU: <strong style="font-family:monospace;">${escapeHtml(activeAju)}</strong></div>
+                    <div style="font-size:10.5px; text-align:left; background:var(--bg-filter); border:1px solid var(--border-color); padding:8px 10px; border-radius:4px; margin-bottom:10px;">
+                        <div>Nomor AJU: <strong style="font-family:monospace;">${escapeHtml(activeAju)}</strong> &bull; Daftar: <strong>${escapeHtml(activeDocData.header?.nomor_daftar || '-')} (${escapeHtml(activeDocData.header?.tanggal_daftar || '-')})</strong></div>
                         <div>Supplier: <strong>${escapeHtml(activeDocData.supplier || '-')}</strong></div>
-                        <div>No. & Tgl Daftar: <strong>${escapeHtml(activeDocData.header?.nomor_daftar || '-')} (${escapeHtml(activeDocData.header?.tanggal_daftar || '-')})</strong></div>
-                        <div style="margin-top:4px; color:var(--text-muted);">Total Item: <b>${activeItems.length}</b> &bull; Total Qty Fisik: <b>${document.getElementById('sumQtyAkt').textContent}</b></div>
+                        <div>SJ / Inv. Supplier: <strong style="color:#d46b08;">${escapeHtml(activeDocData.sj_supplier || '-')}</strong> <span style="color:var(--text-muted);">(Dokumen Eksternal Supplier)</span></div>
+                        <div style="margin-top:3px; color:var(--text-muted);">Total Item: <b>${activeItems.length}</b> &bull; Total Qty Fisik: <b>${document.getElementById('sumQtyAkt').textContent}</b> &bull; Validasi Master: <b style="color:#389e0d;">✓ Semua Sesuai</b></div>
                     </div>
-                    <div style="text-align:left; display:flex; flex-direction:column; gap:10px; font-size:11px;">
+                    <div style="text-align:left; display:flex; flex-direction:column; gap:9px; font-size:11px;">
                         <div>
                             <label style="font-weight:600; display:block; margin-bottom:3px;">
-                                <i class="fa-regular fa-calendar-check" style="color:var(--primary);"></i> Tanggal Aktual Masuk Warehouse (TANGGAL_PROSES) *
+                                <i class="fa-regular fa-calendar-check" style="color:var(--primary);"></i> Tanggal Aktual Masuk Warehouse (TGL_PROSES) *
                             </label>
                             <input type="date" id="swal_tgl_proses" class="filter-control" style="width:100%; height:28px;" value="${today}">
-                            <small style="color:var(--text-muted); font-size:9.5px;">Tanggal fisik barang diterima di gudang (kolom TGL_PROSES di bc_1ab2).</small>
                         </div>
                         <div>
                             <label style="font-weight:600; display:block; margin-bottom:3px;">
-                                <i class="fa-solid fa-file-lines" style="color:var(--primary);"></i> Nomor BUKTI Pemasukan / Surat Jalan Gudang (DOK) *
+                                <i class="fa-solid fa-file-signature" style="color:var(--primary);"></i> No. Bukti Penerimaan Versi Framas (IDN Winline / Auto BPB) *
                             </label>
-                            <input type="text" id="swal_dok" class="filter-control" style="width:100%; height:28px;" value="${escapeHtml(defaultDok)}" placeholder="Contoh: SJ-2026-10-09, GRN-1002, BAST-12">
-                            <small style="color:var(--text-muted); font-size:9.5px;">Nomor bukti penerimaan fisik gudang (kolom DOK di bc_1ab2).</small>
+                            ${idnNoticeHtml}
+                            <div id="swalManualIdnBox" style="display:none; margin-bottom:6px; border:1px solid #d9d9d9; border-radius:4px; padding:6px; background:#fff;">
+                                <div style="display:flex; gap:4px; margin-bottom:4px;">
+                                    <input type="text" id="swalIdnQuery" class="filter-control" style="flex:1; height:24px;" value="${escapeHtml((activeDocData.supplier || '').split(' ')[0])}" placeholder="Ketik No. IDN / PO / Nama Supplier...">
+                                    <button type="button" id="swalBtnRunIdnSearch" class="ant-btn ant-btn-sm ant-btn-primary">Cari</button>
+                                </div>
+                                <div id="swalIdnSearchList" style="max-height:110px; overflow:auto; font-size:10px;"></div>
+                            </div>
+                            <div style="display:flex; gap:5px;">
+                                <input type="text" id="swal_dok" class="filter-control" style="flex:1; height:28px; font-family:monospace; font-weight:700;" value="${escapeHtml(defaultDok)}" placeholder="IDN... atau BPB-FRM1-...">
+                                <button type="button" id="swalBtnGenBpb" class="ant-btn ant-btn-sm" style="height:28px; padding:0 8px;" title="Generate Nomor Bukti Penerimaan Otomatis"><i class="fa-solid fa-bolt" style="color:#fa8c16;"></i> Generate Auto</button>
+                            </div>
+                            <input type="hidden" id="swal_bpb_source" value="${initialSource}">
+                        </div>
+                        <div style="display:grid; grid-template-columns:1.25fr 0.75fr; gap:8px; align-items:start;">
+                            <div style="position:relative;">
+                                <label style="font-weight:600; display:flex; align-items:center; justify-content:space-between; gap:4px; margin-bottom:3px;">
+                                    <span><i class="fa-solid fa-user-check" style="color:#52c41a;"></i> Nama Penerima Barang *</span>
+                                    ${empStatusPill}
+                                </label>
+                                <div style="display:flex; gap:3px;">
+                                    <input type="text" id="swal_penerima" class="filter-control" style="flex:1; height:28px;" value="${escapeHtml(defPenerima)}" placeholder="${empOnline ? 'Ketik nama / bagian (FRAMASDB)...' : 'Nama PIC Penerima di Gudang...'}" autocomplete="off">
+                                    ${empOnline ? '<button type="button" id="btnToggleEmpList" class="ant-btn ant-btn-sm" style="height:28px; padding:0 8px;" title="Buka Daftar Karyawan Aktif"><i class="fa-solid fa-chevron-down"></i></button>' : ''}
+                                </div>
+                                <input type="hidden" id="swal_penerima_sec" value="${escapeHtml(defPenerimaSec)}">
+                                <div id="swal_penerima_sec_badge" style="margin-top:3px; font-size:9.5px; color:${defPenerimaSec ? '#0958d9' : '#8c8c8c'};">
+                                    ${defPenerimaSec ? `<i class="fa-solid fa-sitemap"></i> Bagian: <b>${escapeHtml(defPenerimaSec)}</b>` : (empOnline ? '<i class="fa-regular fa-hand-pointer"></i> Pilih karyawan aktif dari v_emp_table (FRAMASDB)' : '')}
+                                </div>
+                                ${empOnline ? `
+                                <div id="swal_emp_dropdown" style="display:none; margin-top:5px; width:100%; background:#fff; border:1px solid #91caff; border-radius:6px; box-shadow:0 6px 18px rgba(15,23,42,0.12); overflow:hidden;">
+                                    <div style="display:flex; align-items:center; justify-content:space-between; gap:4px; padding:4px 6px; background:#f0f7ff; border-bottom:1px solid #d6e4ff; font-size:9.5px;">
+                                        <div style="display:flex; gap:4px;">
+                                            <button type="button" class="emp-scope-btn active" data-scope="wh" style="padding:2px 7px; border-radius:4px; border:1px solid #1677ff; background:#1677ff; color:#fff; cursor:pointer; font-size:9.5px; font-weight:600;">Warehouse / Logistic</button>
+                                            <button type="button" class="emp-scope-btn" data-scope="all" style="padding:2px 7px; border-radius:4px; border:1px solid #d9d9d9; background:#fff; color:#334155; cursor:pointer; font-size:9.5px; font-weight:600;">Semua Active (${empList.length})</button>
+                                        </div>
+                                        <span id="empMatchCount" style="color:#64748b; font-size:9px;"></span>
+                                    </div>
+                                    <div id="swal_emp_list" style="max-height:165px; overflow-y:auto;"></div>
+                                </div>` : ''}
+                            </div>
+                            <div>
+                                <label style="font-weight:600; display:block; margin-bottom:3px;">
+                                    <i class="fa-solid fa-stamp" style="color:var(--text-muted);"></i> Disetujui / Approval (Opsional)
+                                </label>
+                                <input type="text" id="swal_approval" list="swal_emp_approval_list" class="filter-control" style="width:100%; height:28px;" value="" placeholder="SPV / Kepala Gudang" autocomplete="off">
+                                <datalist id="swal_emp_approval_list">${approvalDatalistOpts}</datalist>
+                            </div>
                         </div>
                     </div>
                 `,
@@ -1539,29 +1522,225 @@ if ($action === 'detail_tab') {
                 showCancelButton: true,
                 confirmButtonColor: '#52c41a',
                 cancelButtonColor: '#8c8c8c',
-                confirmButtonText: '<i class="fa-solid fa-check"></i> Simpan & Posting ke IT Inventory',
+                confirmButtonText: '<i class="fa-solid fa-check"></i> Simpan Bukti Penerimaan &amp; Posting',
                 cancelButtonText: 'Batal',
+                didOpen: () => {
+                    const dokInput = document.getElementById('swal_dok');
+                    const srcInput = document.getElementById('swal_bpb_source');
+                    const tglInput = document.getElementById('swal_tgl_proses');
+                    const idnSel   = document.getElementById('swal_idn_select');
+                    const genBtn   = document.getElementById('swalBtnGenBpb');
+                    const btnSearchIdn = document.getElementById('btnSearchManualIdn');
+                    const manualBox = document.getElementById('swalManualIdnBox');
+
+                    const empInput   = document.getElementById('swal_penerima');
+                    const empSecInp  = document.getElementById('swal_penerima_sec');
+                    const empSecBadge = document.getElementById('swal_penerima_sec_badge');
+                    const empDrop    = document.getElementById('swal_emp_dropdown');
+                    const empListDiv = document.getElementById('swal_emp_list');
+                    const empToggle  = document.getElementById('btnToggleEmpList');
+                    const empCountEl = document.getElementById('empMatchCount');
+                    let empScope     = 'wh';
+
+                    if (empOnline && empInput && empDrop && empListDiv) {
+                        const isWhSec = (sec) => /WAREHOUSE|LOGISTIC|MATERIAL|EXIM|GUDANG/i.test(sec || '');
+
+                        const updateSecUi = (sec) => {
+                            empSecInp.value = sec || '';
+                            if (sec) {
+                                empSecBadge.style.color = '#237804';
+                                empSecBadge.innerHTML = `<i class="fa-solid fa-circle-check"></i> Bagian: <b>${escapeHtml(sec)}</b>`;
+                            } else {
+                                empSecBadge.style.color = '#8c8c8c';
+                                empSecBadge.innerHTML = `<i class="fa-regular fa-hand-pointer"></i> Pilih karyawan aktif dari v_emp_table (FRAMASDB)`;
+                            }
+                        };
+
+                        const renderEmpOptions = () => {
+                            const kw = empInput.value.trim().toUpperCase();
+                            let filtered = empList;
+                            if (kw !== '') {
+                                filtered = empList.filter(e =>
+                                    e.emp_nm.toUpperCase().includes(kw) ||
+                                    (e.sec_desc || '').toUpperCase().includes(kw)
+                                );
+                            } else if (empScope === 'wh') {
+                                filtered = empList.filter(e => isWhSec(e.sec_desc));
+                            }
+                            const sorted = [...filtered].sort((a, b) => {
+                                const aw = /^WAREHOUSE$/i.test(a.sec_desc) ? 0 : (isWhSec(a.sec_desc) ? 1 : 2);
+                                const bw = /^WAREHOUSE$/i.test(b.sec_desc) ? 0 : (isWhSec(b.sec_desc) ? 1 : 2);
+                                if (aw !== bw) return aw - bw;
+                                return a.emp_nm.localeCompare(b.emp_nm);
+                            });
+
+                            const sliced = sorted.slice(0, 120);
+                            if (empCountEl) {
+                                empCountEl.textContent = `${filtered.length} cocok` + (filtered.length > 120 ? ' (top 120)' : '');
+                            }
+                            if (sliced.length === 0) {
+                                empListDiv.innerHTML = `<div style="padding:10px; text-align:center; color:#8c8c8c; font-size:10px;">Tidak ada karyawan aktif yang cocok. Coba klik "Semua Active".</div>`;
+                                return;
+                            }
+                            empListDiv.innerHTML = sliced.map(e => {
+                                const isExactWh = /^WAREHOUSE$/i.test(e.sec_desc);
+                                const pillBg = isExactWh ? '#e6f4ff' : '#f1f5f9';
+                                const pillCol = isExactWh ? '#0958d9' : '#475569';
+                                return `<div class="emp-pick-row" data-nm="${escapeHtml(e.emp_nm)}" data-sec="${escapeHtml(e.sec_desc)}" style="display:flex; align-items:center; justify-content:space-between; gap:6px; padding:5px 8px; cursor:pointer; border-bottom:1px solid #f1f5f9; font-size:10px;">
+                                    <span style="font-weight:600; color:#0f172a;">${escapeHtml(e.emp_nm)}</span>
+                                    <span style="background:${pillBg}; color:${pillCol}; padding:1px 6px; border-radius:4px; font-size:8.5px; font-weight:700; white-space:nowrap;">${escapeHtml(e.sec_desc || '-')}</span>
+                                </div>`;
+                            }).join('');
+
+                            empListDiv.querySelectorAll('.emp-pick-row').forEach(row => {
+                                row.addEventListener('mouseenter', () => { row.style.background = '#f0f7ff'; });
+                                row.addEventListener('mouseleave', () => { row.style.background = ''; });
+                                row.addEventListener('mousedown', (ev) => {
+                                    ev.preventDefault();
+                                    empInput.value = row.dataset.nm;
+                                    updateSecUi(row.dataset.sec);
+                                    empDrop.style.display = 'none';
+                                });
+                            });
+                        };
+
+                        empDrop.querySelectorAll('.emp-scope-btn').forEach(btn => {
+                            btn.addEventListener('mousedown', (ev) => {
+                                ev.preventDefault();
+                                empScope = btn.dataset.scope;
+                                empDrop.querySelectorAll('.emp-scope-btn').forEach(b => {
+                                    const active = b.dataset.scope === empScope;
+                                    b.style.background = active ? '#1677ff' : '#fff';
+                                    b.style.color = active ? '#fff' : '#334155';
+                                    b.style.borderColor = active ? '#1677ff' : '#d9d9d9';
+                                });
+                                renderEmpOptions();
+                            });
+                        });
+
+                        empInput.addEventListener('focus', () => {
+                            renderEmpOptions();
+                            empDrop.style.display = 'block';
+                        });
+                        empInput.addEventListener('input', () => {
+                            const exact = empList.find(e => e.emp_nm.toUpperCase() === empInput.value.trim().toUpperCase());
+                            updateSecUi(exact ? exact.sec_desc : '');
+                            renderEmpOptions();
+                            empDrop.style.display = 'block';
+                        });
+                        if (empToggle) {
+                            empToggle.addEventListener('click', () => {
+                                if (empDrop.style.display === 'none') {
+                                    renderEmpOptions();
+                                    empDrop.style.display = 'block';
+                                    empInput.focus();
+                                } else {
+                                    empDrop.style.display = 'none';
+                                }
+                            });
+                        }
+                        document.addEventListener('mousedown', (ev) => {
+                            if (empDrop && !empDrop.contains(ev.target) && ev.target !== empInput && ev.target !== empToggle && !(empToggle && empToggle.contains(ev.target))) {
+                                empDrop.style.display = 'none';
+                            }
+                        });
+                    }
+
+                    const refreshAutoBpb = async () => {
+                        const r = await fetch(`warehouse_incoming.php?action=generate_bpb_no&cmp_id=${encodeURIComponent(activeDocData.doc_cmp || cmpId)}&tgl=${encodeURIComponent(tglInput.value)}`);
+                        const j = await r.json();
+                        if (j.status === 'OK' && j.bpb_no) {
+                            dokInput.value = j.bpb_no;
+                            srcInput.value = 'AUTO_BPB';
+                        }
+                    };
+
+                    if (genBtn) genBtn.addEventListener('click', refreshAutoBpb);
+                    if (tglInput) tglInput.addEventListener('change', () => {
+                        if (srcInput.value === 'AUTO_BPB') refreshAutoBpb();
+                    });
+                    if (idnSel) {
+                        idnSel.addEventListener('change', () => {
+                            if (idnSel.value === '__AUTO_BPB__') {
+                                refreshAutoBpb();
+                            } else {
+                                dokInput.value = idnSel.value;
+                                srcInput.value = 'WINLINE_IDN';
+                            }
+                        });
+                    }
+                    dokInput.addEventListener('input', () => {
+                        const v = dokInput.value.trim().toUpperCase();
+                        if (v.startsWith('IDN') || v.startsWith('DNS')) srcInput.value = 'WINLINE_IDN';
+                        else if (v.startsWith('BPB-')) srcInput.value = 'AUTO_BPB';
+                        else srcInput.value = 'MANUAL';
+                    });
+                    if (btnSearchIdn && manualBox) {
+                        btnSearchIdn.addEventListener('click', () => {
+                            manualBox.style.display = manualBox.style.display === 'none' ? 'block' : 'none';
+                        });
+                        const runBtn = document.getElementById('swalBtnRunIdnSearch');
+                        const qInp = document.getElementById('swalIdnQuery');
+                        const listDiv = document.getElementById('swalIdnSearchList');
+                        const execSearch = async () => {
+                            listDiv.innerHTML = 'Mencari di Winline...';
+                            const r = await fetch(`warehouse_incoming.php?action=search_winline_idn&q=${encodeURIComponent(qInp.value.trim())}`);
+                            const j = await r.json();
+                            if (j.status !== 'OK' || !(j.data || []).length) {
+                                listDiv.innerHTML = `<span style="color:#8c8c8c;">${escapeHtml(j.message || 'Tidak ditemukan IDN yang cocok.')}</span>`;
+                                return;
+                            }
+                            listDiv.innerHTML = j.data.map(x => `<div style="display:flex;justify-content:space-between;align-items:center;padding:3px 4px;border-bottom:1px solid #f1f5f9;"><span><b>${escapeHtml(x.dn_no)}</b> (${escapeHtml(x.idn_dt)}) &mdash; ${escapeHtml(x.supplier_name)}</span><button type="button" class="ant-btn ant-btn-sm ant-btn-primary pick-idn-manual" data-dn="${escapeHtml(x.dn_no)}">Pakai</button></div>`).join('');
+                            listDiv.querySelectorAll('.pick-idn-manual').forEach(pb => {
+                                pb.addEventListener('click', () => {
+                                    dokInput.value = pb.dataset.dn;
+                                    srcInput.value = 'WINLINE_IDN';
+                                    manualBox.style.display = 'none';
+                                });
+                            });
+                        };
+                        if (runBtn) runBtn.addEventListener('click', execSearch);
+                    }
+                },
                 preConfirm: () => {
                     const tgl = document.getElementById('swal_tgl_proses').value;
                     const dok = document.getElementById('swal_dok').value.trim();
+                    const bpbSource = document.getElementById('swal_bpb_source').value;
+                    let penerima = document.getElementById('swal_penerima').value.trim();
+                    let penerimaSec = document.getElementById('swal_penerima_sec').value.trim();
+                    const approval = document.getElementById('swal_approval').value.trim();
                     if (!tgl) {
                         Swal.showValidationMessage('Tanggal Aktual Masuk wajib diisi!');
                         return false;
                     }
                     if (!dok) {
-                        Swal.showValidationMessage('Nomor Bukti Pemasukan (DOK) wajib diisi!');
+                        Swal.showValidationMessage('Nomor Bukti Penerimaan Framas (IDN / BPB) wajib diisi!');
                         return false;
                     }
-                    return { tgl_proses: tgl, dok: dok };
+                    if (!penerima) {
+                        Swal.showValidationMessage('Nama Penerima Barang wajib diisi untuk Bukti Penerimaan!');
+                        return false;
+                    }
+                    if (empOnline) {
+                        const matchedEmp =
+                            empList.find(e => e.emp_nm.toUpperCase() === penerima.toUpperCase() && penerimaSec !== '' && (e.sec_desc || '').toUpperCase() === penerimaSec.toUpperCase()) ||
+                            empList.find(e => e.emp_nm.toUpperCase() === penerima.toUpperCase());
+                        if (!matchedEmp) {
+                            Swal.showValidationMessage('Nama Penerima Barang harus dipilih dari daftar Karyawan Aktif (FRAMASDB - v_emp_table)!');
+                            return false;
+                        }
+                        penerima = matchedEmp.emp_nm;
+                        penerimaSec = matchedEmp.sec_desc || '';
+                    }
+                    return { tgl_proses: tgl, dok: dok, bpb_source: bpbSource, penerima_nama: penerima, penerima_sec: penerimaSec, approval_nama: approval };
                 }
             });
 
             if (!formValues) return;
 
-            // Eksekusi POST
             Swal.fire({
-                title: 'Memproses Posting IT Inventory',
-                html: 'Menyimpan rincian fisik barang ke tabel IT Inventory (bc_1ab2)...',
+                title: 'Menyimpan Bukti Penerimaan...',
+                html: 'Memvalidasi Master Barang, menyimpan Bukti Penerimaan & memposting ke IT Inventory (bc_1ab2)...',
                 allowOutsideClick: false,
                 didOpen: () => { Swal.showLoading(); }
             });
@@ -1572,6 +1751,10 @@ if ($action === 'detail_tab') {
                 payload.append('nomor_aju', activeAju);
                 payload.append('tanggal_proses', formValues.tgl_proses);
                 payload.append('dok', formValues.dok);
+                payload.append('bpb_source', formValues.bpb_source);
+                payload.append('penerima_nama', formValues.penerima_nama);
+                payload.append('penerima_sec', formValues.penerima_sec || '');
+                payload.append('approval_nama', formValues.approval_nama);
                 payload.append('items', JSON.stringify(activeItems));
 
                 const res = await fetch('warehouse_incoming.php', {
@@ -1582,15 +1765,20 @@ if ($action === 'detail_tab') {
                 const result = await res.json();
 
                 if (result.status === 'OK') {
-                    Swal.fire({
-                        icon: 'success',
-                        title: 'Penerimaan Berhasil Dikonfirmasi!',
-                        text: result.message,
-                        timer: 2500,
-                        showConfirmButton: false
-                    });
                     loadList();
                     selectAju(activeAju);
+                    const prtConfirm = await Swal.fire({
+                        icon: 'success',
+                        title: 'Penerimaan Berhasil Disimpan!',
+                        html: result.message,
+                        showCancelButton: true,
+                        confirmButtonColor: '#1677ff',
+                        confirmButtonText: '<i class="fa-solid fa-print"></i> Cetak Bukti Penerimaan',
+                        cancelButtonText: 'Tutup'
+                    });
+                    if (prtConfirm.isConfirmed) {
+                        printReceipt(activeAju);
+                    }
                 } else {
                     Swal.fire('Gagal Posting', result.message, 'error');
                 }
@@ -1599,7 +1787,7 @@ if ($action === 'detail_tab') {
             }
         }
 
-        // 5. Batalkan Posting (Unposting)
+                // 5. Batalkan Posting (Unposting)
         async function unpostItInventory() {
             const confirm = await Swal.fire({
                 title: 'Batalkan Posting IT Inventory?',

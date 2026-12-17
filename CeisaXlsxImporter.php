@@ -217,7 +217,11 @@ class CeisaXlsxImporter {
             try {
                 $stmt = $this->pdo->query("DESCRIBE `$tableName`");
                 while ($r = $stmt->fetch(PDO::FETCH_ASSOC)) {
-                    $cols[strtolower($r['Field'])] = true;
+                    $maxLen = 0;
+                    if (preg_match('/^(?:var)?char\((\d+)\)/i', (string)($r['Type'] ?? ''), $m)) {
+                        $maxLen = (int)$m[1];
+                    }
+                    $cols[strtolower($r['Field'])] = $maxLen;
                 }
             } catch (Exception $e) {
                 $cols = [];
@@ -227,7 +231,11 @@ class CeisaXlsxImporter {
                 $res = @mysqli_query($this->koneksi, "DESCRIBE `$tableName`");
                 if ($res) {
                     while ($r = mysqli_fetch_assoc($res)) {
-                        $cols[strtolower($r['Field'])] = true;
+                        $maxLen = 0;
+                    if (preg_match('/^(?:var)?char\((\d+)\)/i', (string)($r['Type'] ?? ''), $m)) {
+                        $maxLen = (int)$m[1];
+                    }
+                    $cols[strtolower($r['Field'])] = $maxLen;
                     }
                 }
             } catch (Exception $e) {
@@ -250,7 +258,23 @@ class CeisaXlsxImporter {
     /**
      * Sanitasi & normalisasi nilai kolom untuk MySQL
      */
-    private function normalizeValue($colName, $val) {
+    private function truncateToColMax($val, $maxLen) {
+        if ($maxLen > 0 && is_string($val)) {
+            if (function_exists('mb_strlen') && function_exists('mb_substr')) {
+                if (mb_strlen($val, 'UTF-8') > $maxLen) {
+                    return mb_substr($val, 0, $maxLen, 'UTF-8');
+                }
+            } elseif (strlen($val) > $maxLen) {
+                return substr($val, 0, $maxLen);
+            }
+        }
+        return $val;
+    }
+
+    /**
+     * Sanitasi & normalisasi nilai kolom untuk MySQL
+     */
+    private function normalizeValue($colName, $val, $maxLen = 0) {
         if ($val === '' || $val === null) {
             return null;
         }
@@ -309,7 +333,7 @@ class CeisaXlsxImporter {
             }
         }
 
-        return $val;
+        return $this->truncateToColMax($val, $maxLen);
     }
 
     /**
@@ -343,7 +367,8 @@ class CeisaXlsxImporter {
                 foreach ($cols as $c) {
                     $val = $r[$c] ?? null;
                     $rowPlaceholders[] = '?';
-                    $bindParams[] = $this->normalizeValue($c, $val);
+                    $maxLen = is_int($tableCols[$c] ?? null) ? $tableCols[$c] : 0;
+                    $bindParams[] = $this->normalizeValue($c, $val, $maxLen);
                 }
                 $valuesClauses[] = '(' . implode(', ', $rowPlaceholders) . ')';
             }
@@ -440,6 +465,20 @@ class CeisaXlsxImporter {
         }
         if (empty($cmpId)) {
             throw new Exception("cmp_id (Company ID / NPWP) harus ditentukan untuk multi-company.");
+        }
+
+        // Resolusi plant yang tepat (Multi-Tenant PT FRAMAS INDONESIA - Prioritas Acuan bc_1ab2)
+        require_once __DIR__ . '/plant_validator_helper.php';
+        if (function_exists('resolveDocumentPlant')) {
+            $entRows = $excelData['ENTITAS'] ?? [];
+            $headerDoc = $excelData['HEADER'][0]['kode_dokumen'] ?? ($kodeDokumen ?? '');
+            $ab2Plants = ($this->koneksi && function_exists('getBc1ab2PlantsForAju'))
+                ? getBc1ab2PlantsForAju($this->koneksi, $primaryAju)
+                : null;
+            $resolvedPlant = resolveDocumentPlant($primaryAju, $headerDoc, $cmpId, $entRows, $ab2Plants);
+            if (!empty($resolvedPlant['plant']) && in_array($resolvedPlant['plant'], ['FRM-1', 'FRM-2', 'FRM-3', 'PDPLB'])) {
+                $cmpId = $resolvedPlant['plant'];
+            }
         }
 
         // Normalisasi $cmpId ke cmp_id resmi terdaftar di bc_ceisa_company

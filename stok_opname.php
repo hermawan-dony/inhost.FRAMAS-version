@@ -47,10 +47,10 @@ if ($action === 'list') {
     $whereSql = 'WHERE ' . implode(' AND ', $where);
 
     $sql = "SELECT 
-        a.tgl_so, a.kode_barang, b.URAIAN, b.KLAS, a.unit, a.stok, a.sesuai, 
-        a.aktual, a.selisih, a.note, a.set_by, a.tipe, a.no_spp
+        a.cmp_id, a.tgl_so, a.kode_barang, b.URAIAN, b.KLAS, a.unit, a.stok, a.sesuai, 
+        a.aktual, a.selisih, a.note, a.set_by, a.tipe
     FROM bc_so a
-    LEFT JOIN bc_material b ON b.cmp_id = a.cmp_id AND b.KODE_BARANG = a.kode_barang
+    LEFT JOIN bc_material b ON (b.cmp_id = a.cmp_id OR b.cmp_id = '' OR b.cmp_id IS NULL) AND b.KODE_BARANG = a.kode_barang
     $whereSql
     ORDER BY a.tgl_so DESC, b.KLAS ASC, a.kode_barang ASC
     LIMIT 500";
@@ -198,6 +198,230 @@ if ($action === 'delete') {
     exit;
 }
 
+// =========================================================================
+// 5A. AJAX: ADJUST OTOMATIS VIA ISSUE PRODUKSI (SINGLE ITEM)
+// =========================================================================
+if ($action === 'adjust_issue') {
+    header('Content-Type: application/json; charset=utf-8');
+    
+    $tgl_so = trim($_POST['tgl_so'] ?? '');
+    $kode   = trim($_POST['kode_barang'] ?? '');
+    $reqCmp = trim($_POST['cmp_id'] ?? ($sessionCmpId ?: 'FRM-1'));
+    if (empty($reqCmp) || $reqCmp === 'ALL') $reqCmp = 'FRM-1';
+    
+    if (empty($tgl_so) || empty($kode)) {
+        echo json_encode(['status' => 'ERROR', 'message' => 'Parameter tgl_so dan kode_barang wajib diisi.']);
+        exit;
+    }
+
+    $escTgl  = $koneksi->real_escape_string($tgl_so);
+    $escKode = $koneksi->real_escape_string($kode);
+    $escCmp  = $koneksi->real_escape_string($reqCmp);
+
+    // Ambil record bc_so
+    $qSo = $koneksi->query("SELECT tgl_so, kode_barang, unit, stok, aktual, selisih, note, cmp_id FROM bc_so WHERE tgl_so = '$escTgl' AND kode_barang = '$escKode' AND (cmp_id = '$escCmp' OR cmp_id = '' OR cmp_id IS NULL) LIMIT 1");
+    if (!$qSo || $qSo->num_rows === 0) {
+        echo json_encode(['status' => 'ERROR', 'message' => "Record Stok Opname untuk barang '$kode' pada tanggal $tgl_so tidak ditemukan."]);
+        exit;
+    }
+    $soRow = $qSo->fetch_assoc();
+    $aktual = (float)$soRow['aktual'];
+    $stok   = (float)$soRow['stok'];
+    $delta  = $aktual - $stok;
+    $unit   = trim($soRow['unit'] ?? 'PCE') ?: 'PCE';
+
+    if (abs($delta) < 0.0001) {
+        echo json_encode(['status' => 'ERROR', 'message' => "Stok barang '$kode' sudah sesuai (selisih 0), tidak perlu adjustment."]);
+        exit;
+    }
+
+    // Ambil Uraian & Klas dari bc_material
+    $qMat = $koneksi->query("SELECT URAIAN, KLAS, KODE_SATUAN FROM bc_material WHERE KODE_BARANG = '$escKode' AND (cmp_id = '$escCmp' OR cmp_id = '' OR cmp_id IS NULL) LIMIT 1");
+    $matRow = $qMat ? $qMat->fetch_assoc() : null;
+    $uraian = trim($matRow['URAIAN'] ?? $kode);
+    $klas   = trim($matRow['KLAS'] ?? 'Raw Materials') ?: 'Raw Materials';
+
+    // Tipe Issue:
+    // delta > 0 (Fisik > Sistem): AB = 'A' (Penerimaan / Return Sisa Produksi)
+    // delta < 0 (Fisik < Sistem): AB = 'B' (Pengeluaran / Pemakaian Produksi)
+    $ab = ($delta > 0) ? 'A' : 'B';
+    $qty = abs($delta);
+    $tipeDesc = ($ab === 'A') ? 'Pemasukan / Pengembalian Sisa Produksi (Return)' : 'Pengeluaran / Pemakaian di Produksi (WIP)';
+
+    $cleanCodeNoSpecial = substr(preg_replace('/[^A-Za-z0-9]/', '', $kode), 0, 15);
+    $dateCompact = str_replace('-', '', $tgl_so);
+    $baseNo = "ADJ-SO-$dateCompact-$cleanCodeNoSpecial";
+    $noBukti = $baseNo;
+    $seq = 1;
+    while (true) {
+        $chkNo = $koneksi->query("SELECT 1 FROM bc_issue_hdr WHERE cmp_id = '$escCmp' AND no_bukti = '$noBukti' LIMIT 1");
+        if (!$chkNo || $chkNo->num_rows === 0) break;
+        $noBukti = $baseNo . '-' . sprintf('%02d', $seq++);
+    }
+
+    $hdrId = bin2hex(random_bytes(16));
+    $dtlId = bin2hex(random_bytes(16));
+    $escNoBukti = $koneksi->real_escape_string($noBukti);
+    $escUraian  = $koneksi->real_escape_string($uraian);
+    $escKlas    = $koneksi->real_escape_string($klas);
+    $escUnit    = $koneksi->real_escape_string($unit);
+    $escUser    = $koneksi->real_escape_string($sessionUser);
+    $noteIssue  = "Penyesuaian Selisih Stok Opname per $tgl_so ($tipeDesc: " . number_format($qty, 2) . " $unit)";
+    $escNote    = $koneksi->real_escape_string($noteIssue);
+
+    $koneksi->begin_transaction();
+    try {
+        // 1. Insert Header
+        $insHdr = "INSERT INTO bc_issue_hdr 
+            (cmp_id, id, tgl, no_bukti, dept, AB, klas, pic, setby, iscancel, note)
+            VALUES 
+            ('$escCmp', '$hdrId', '$escTgl', '$escNoBukti', 'PROD', '$ab', '$escKlas', '$escUser', '$escUser', 'N', '$escNote')";
+        if (!$koneksi->query($insHdr)) {
+            throw new Exception("Gagal membuat Header Issue: " . $koneksi->error);
+        }
+
+        // 2. Insert Detail
+        $insDtl = "INSERT INTO bc_issue_dtl 
+            (cmp_id, id, id_hdr, kode_barang, nama_barang, qty, sat, note, setby, seq, harga)
+            VALUES 
+            ('$escCmp', '$dtlId', '$hdrId', '$escKode', '$escUraian', $qty, '$escUnit', '$escNote', '$escUser', 1, 0)";
+        if (!$koneksi->query($insDtl)) {
+            throw new Exception("Gagal membuat Detail Issue: " . $koneksi->error);
+        }
+
+        // 3. Update bc_so
+        $updSo = "UPDATE bc_so SET 
+            stok = $aktual, 
+            selisih = 0, 
+            sesuai = 'Y', 
+            note = CONCAT(COALESCE(note,''), ' [Adjusted Issue: $escNoBukti ($ab " . number_format($qty, 2) . ")]')
+            WHERE tgl_so = '$escTgl' AND kode_barang = '$escKode' AND (cmp_id = '$escCmp' OR cmp_id = '' OR cmp_id IS NULL)";
+        if (!$koneksi->query($updSo)) {
+            throw new Exception("Gagal update status Stok Opname: " . $koneksi->error);
+        }
+
+        $koneksi->commit();
+
+        echo json_encode([
+            'status'      => 'OK',
+            'message'     => "Penyesuaian stok berhasil dibuat via Issue Produksi!\n\nNomor Bukti: $noBukti\nTipe: $ab ($tipeDesc)\nJumlah: " . number_format($qty, 2) . " $unit",
+            'no_bukti'    => $noBukti,
+            'ab'          => $ab,
+            'qty'         => $qty,
+            'kode_barang' => $kode,
+            'tgl_so'      => $tgl_so
+        ]);
+        exit;
+    } catch (Exception $e) {
+        $koneksi->rollback();
+        echo json_encode(['status' => 'ERROR', 'message' => $e->getMessage()]);
+        exit;
+    }
+}
+
+// =========================================================================
+// 5B. AJAX: BATCH ADJUST OTOMATIS SEMUA SELISIH VIA ISSUE PRODUKSI
+// =========================================================================
+if ($action === 'batch_adjust_issue') {
+    header('Content-Type: application/json; charset=utf-8');
+    
+    $tgl_so = trim($_POST['tgl_so'] ?? '');
+    $reqCmp = trim($_POST['cmp_id'] ?? ($sessionCmpId ?: 'FRM-1'));
+    if (empty($reqCmp) || $reqCmp === 'ALL') $reqCmp = 'FRM-1';
+    
+    if (empty($tgl_so)) {
+        echo json_encode(['status' => 'ERROR', 'message' => 'Pilih tanggal SO terlebih dahulu untuk proses batch adjust.']);
+        exit;
+    }
+
+    $escTgl = $koneksi->real_escape_string($tgl_so);
+    $escCmp = $koneksi->real_escape_string($reqCmp);
+
+    // Ambil semua yang berselisih
+    $sqlSelisih = "SELECT a.tgl_so, a.kode_barang, a.unit, a.stok, a.aktual, a.selisih, a.note, b.URAIAN, b.KLAS
+                   FROM bc_so a
+                   LEFT JOIN bc_material b ON b.KODE_BARANG = a.kode_barang AND (b.cmp_id = a.cmp_id OR b.cmp_id = '' OR b.cmp_id IS NULL)
+                   WHERE a.tgl_so = '$escTgl' 
+                     AND a.selisih <> 0
+                     AND (a.cmp_id = '$escCmp' OR a.cmp_id = '' OR a.cmp_id IS NULL)";
+    $res = $koneksi->query($sqlSelisih);
+    if (!$res || $res->num_rows === 0) {
+        echo json_encode(['status' => 'ERROR', 'message' => "Tidak ada data selisih pada tanggal $tgl_so."]);
+        exit;
+    }
+
+    $itemsToAdjust = [];
+    while ($r = $res->fetch_assoc()) $itemsToAdjust[] = $r;
+
+    $koneksi->begin_transaction();
+    $adjustedCount = 0;
+    $dateCompact = str_replace('-', '', $tgl_so);
+
+    try {
+        foreach ($itemsToAdjust as $idx => $it) {
+            $kode = trim($it['kode_barang']);
+            $aktual = (float)$it['aktual'];
+            $stok = (float)$it['stok'];
+            $delta = $aktual - $stok;
+            if (abs($delta) < 0.0001) continue;
+
+            $unit = trim($it['unit'] ?? 'PCE') ?: 'PCE';
+            $uraian = trim($it['URAIAN'] ?? $kode);
+            $klas = trim($it['KLAS'] ?? 'Raw Materials') ?: 'Raw Materials';
+            $ab = ($delta > 0) ? 'A' : 'B';
+            $qty = abs($delta);
+
+            $cleanCode = substr(preg_replace('/[^A-Za-z0-9]/', '', $kode), 0, 15);
+            $noBukti = "ADJ-SO-$dateCompact-$cleanCode";
+            $hdrId = bin2hex(random_bytes(16));
+            $dtlId = bin2hex(random_bytes(16));
+
+            $escKd = $koneksi->real_escape_string($kode);
+            $escNoBukti = $koneksi->real_escape_string($noBukti);
+            $escUr = $koneksi->real_escape_string($uraian);
+            $escKl = $koneksi->real_escape_string($klas);
+            $escSat = $koneksi->real_escape_string($unit);
+            $escUser = $koneksi->real_escape_string($sessionUser);
+            $tipeDesc = ($ab === 'A') ? 'Pengembalian Produksi' : 'Pemakaian Produksi';
+            $escNote = $koneksi->real_escape_string("Batch Adjust SO $tgl_so ($tipeDesc: " . number_format($qty, 2) . " $unit)");
+
+            // Insert Header
+            $koneksi->query("INSERT INTO bc_issue_hdr 
+                (cmp_id, id, tgl, no_bukti, dept, AB, klas, pic, setby, iscancel, note)
+                VALUES 
+                ('$escCmp', '$hdrId', '$escTgl', '$escNoBukti', 'PROD', '$ab', '$escKl', '$escUser', '$escUser', 'N', '$escNote')");
+
+            // Insert Detail
+            $koneksi->query("INSERT INTO bc_issue_dtl 
+                (cmp_id, id, id_hdr, kode_barang, nama_barang, qty, sat, note, setby, seq, harga)
+                VALUES 
+                ('$escCmp', '$dtlId', '$hdrId', '$escKd', '$escUr', $qty, '$escSat', '$escNote', '$escUser', 1, 0)");
+
+            // Update bc_so
+            $koneksi->query("UPDATE bc_so SET 
+                stok = $aktual, 
+                selisih = 0, 
+                sesuai = 'Y', 
+                note = CONCAT(COALESCE(note,''), ' [Batch Adj: $escNoBukti ($ab " . number_format($qty, 2) . ")]')
+                WHERE tgl_so = '$escTgl' AND kode_barang = '$escKd' AND (cmp_id = '$escCmp' OR cmp_id = '' OR cmp_id IS NULL)");
+
+            $adjustedCount++;
+        }
+
+        $koneksi->commit();
+        echo json_encode([
+            'status' => 'OK',
+            'message' => "Berhasil menyesuaikan $adjustedCount item selisih pada tanggal $tgl_so melalui transaksi Issue Produksi.",
+            'adjusted_count' => $adjustedCount
+        ]);
+        exit;
+    } catch (Exception $e) {
+        $koneksi->rollback();
+        echo json_encode(['status' => 'ERROR', 'message' => 'Batch adjust gagal: ' . $e->getMessage()]);
+        exit;
+    }
+}
+
 // 5. AJAX: IMPORT DATA DARI EXCEL (BATCH UPSERT STOK OPNAME)
 if ($action === 'import_excel') {
     header('Content-Type: application/json; charset=utf-8');
@@ -271,6 +495,165 @@ if ($qKlas) {
             document.documentElement.setAttribute('data-theme', theme);
             document.documentElement.style.colorScheme = theme;
         })();
+        // ⚡ Adjust Otomatis via Issue Produksi (Single Item)
+        async function triggerSingleAdjust(tgl, kode, selisih, unit, stok, aktual) {
+            const isReturn = selisih > 0;
+            const tipeText = isReturn ? "Pemasukan / Pengembalian Produksi (Return)" : "Pengeluaran / Pemakaian di Produksi (WIP)";
+            const tipeAb = isReturn ? "A (Penambahan Stok)" : "B (Pengurangan Stok)";
+            const qtyStr = Math.abs(selisih).toLocaleString("id-ID", {minimumFractionDigits: 2});
+
+            const result = await Swal.fire({
+                title: "⚡ Adjust via Issue Produksi?",
+                html: `
+                    <div style="text-align:left; font-size:11.5px; line-height:1.6; background:rgba(24,144,255,0.05); border:1px solid rgba(24,144,255,0.2); border-radius:6px; padding:12px 14px;">
+                        <div><b>Kode Barang:</b> <code style="font-size:12px; font-weight:700; color:var(--primary);">${escapeHtml(kode)}</code></div>
+                        <div><b>Tanggal SO:</b> ${tgl}</div>
+                        <div><b>Stok Sistem:</b> ${Number(stok).toLocaleString("id-ID", {minimumFractionDigits:2})} ${unit}</div>
+                        <div><b>Stok Fisik SO:</b> ${Number(aktual).toLocaleString("id-ID", {minimumFractionDigits:2})} ${unit}</div>
+                        <div style="margin-top:6px; padding-top:6px; border-top:1px dashed #d9d9d9;">
+                            <b>Selisih Yang Disesuaikan:</b> <span style="font-weight:700; color:${isReturn ? "var(--warning)" : "var(--danger)"};">${selisih > 0 ? "+" : ""}${selisih} ${unit}</span>
+                        </div>
+                    </div>
+                    <div style="margin-top:12px; font-size:11px; text-align:left;">
+                        Sistem akan membuat transaksi Issue:
+                        <ul style="margin:4px 0 0 16px; padding:0;">
+                            <li>Tipe Mutasi: <b>${tipeAb}</b> (${tipeText})</li>
+                            <li>Jumlah: <b>${qtyStr} ${unit}</b></li>
+                            <li>Tgl Transaksi: <b>${tgl}</b></li>
+                            <li style="color:var(--success); font-weight:600;"><i class="fa-solid fa-shield-halved"></i> Dokumen pabean (BC 2.3/4.0/2.7) tetap 100% utuh tanpa diubah.</li>
+                        </ul>
+                    </div>
+                `,
+                icon: "question",
+                showCancelButton: true,
+                confirmButtonColor: "#faad14",
+                cancelButtonColor: "#8c8c8c",
+                confirmButtonText: "<i class=\"fa-solid fa-bolt\"></i> Ya, Buat Issue Sekarang",
+                cancelButtonText: "Batal"
+            });
+
+            if (!result.isConfirmed) return;
+
+            Swal.fire({
+                title: "Memproses Penyesuaian...",
+                text: "Membuat dokumen Issue Produksi di sistem...",
+                allowOutsideClick: false,
+                didOpen: () => Swal.showLoading()
+            });
+
+            try {
+                const formData = new FormData();
+                formData.append("tgl_so", tgl);
+                formData.append("kode_barang", kode);
+                formData.append("cmp_id", sessionCmpId);
+
+                const res = await fetch("stok_opname.php?action=adjust_issue", {
+                    method: "POST",
+                    body: formData
+                });
+                const json = await res.json();
+
+                if (json.status === "OK") {
+                    Swal.fire({
+                        title: "Penyesuaian Berhasil!",
+                        html: `
+                            <div style="font-size:12px; text-align:left; line-height:1.6;">
+                                <div><i class="fa-solid fa-check" style="color:var(--success);"></i> Transaksi Issue berhasil di-generate:</div>
+                                <div style="background:rgba(82,196,26,0.08); border:1px solid rgba(82,196,26,0.25); border-radius:4px; padding:8px 12px; margin-top:8px;">
+                                    <div><b>No Bukti:</b> <code>${json.no_bukti}</code></div>
+                                    <div><b>Tipe:</b> ${json.ab === "A" ? "Penerimaan Sisa Produksi (A)" : "Pemakaian Produksi (B)"}</div>
+                                    <div><b>Qty:</b> ${Number(json.qty).toLocaleString("id-ID", {minimumFractionDigits:2})} ${unit}</div>
+                                </div>
+                                <div style="margin-top:8px; color:var(--text-muted); font-size:10.5px;">
+                                    Status Stok Opname telah diperbarui menjadi <b>Sesuai</b> (Selisih 0.00). Saldo IT Inventory pada tanggal tersebut sekarang klop dengan fisik.
+                                </div>
+                            </div>
+                        `,
+                        icon: "success"
+                    }).then(() => loadData());
+                } else {
+                    Swal.fire("Gagal", json.message || "Terjadi kesalahan sistem.", "error");
+                }
+            } catch (err) {
+                Swal.fire("Error", err.message, "error");
+            }
+        }
+
+        // ⚡ Batch Adjust Semua Selisih via Issue Produksi
+        async function triggerBatchAdjust() {
+            const tgl = document.getElementById("filter-tgl").value;
+            if (!tgl) {
+                Swal.fire({
+                    title: "Pilih Tanggal SO",
+                    text: "Silakan pilih salah satu Tanggal SO pada filter dropdown di atas terlebih dahulu.",
+                    icon: "info"
+                });
+                return;
+            }
+
+            const selisihItems = currentData.filter(r => parseFloat(r.selisih) !== 0);
+            if (selisihItems.length === 0) {
+                Swal.fire({
+                    title: "Tidak Ada Selisih",
+                    text: `Semua data Stok Opname pada tanggal ${tgl} sudah sesuai (tidak ada selisih).`,
+                    icon: "success"
+                });
+                return;
+            }
+
+            const result = await Swal.fire({
+                title: "⚡ Batch Adjust Semua Selisih?",
+                html: `
+                    <div style="text-align:left; font-size:11.5px; line-height:1.6;">
+                        Ditemukan sebanyak <b>${selisihItems.length} item</b> yang memiliki selisih pada tanggal <b>${tgl}</b>.<br><br>
+                        Sistem akan otomatis meng-generate transaksi <b>Issue Produksi</b> untuk setiap item berselisih:
+                        <ul style="margin:6px 0 0 16px; padding:0;">
+                            <li>Fisik > Sistem: Otomatis dibuatkan <b>Pengembalian Produksi (Tipe A)</b></li>
+                            <li>Fisik < Sistem: Otomatis dibuatkan <b>Pemakaian Produksi (Tipe B)</b></li>
+                        </ul>
+                    </div>
+                `,
+                icon: "warning",
+                showCancelButton: true,
+                confirmButtonColor: "#faad14",
+                cancelButtonColor: "#8c8c8c",
+                confirmButtonText: `<i class="fa-solid fa-bolt"></i> Ya, Adjust Semua (${selisihItems.length} Item)`,
+                cancelButtonText: "Batal"
+            });
+
+            if (!result.isConfirmed) return;
+
+            Swal.fire({
+                title: "Memproses Batch Adjust...",
+                text: `Menyesuaikan ${selisihItems.length} item via transaksi Issue...`,
+                allowOutsideClick: false,
+                didOpen: () => Swal.showLoading()
+            });
+
+            try {
+                const formData = new FormData();
+                formData.append("tgl_so", tgl);
+                formData.append("cmp_id", sessionCmpId);
+
+                const res = await fetch("stok_opname.php?action=batch_adjust_issue", {
+                    method: "POST",
+                    body: formData
+                });
+                const json = await res.json();
+
+                if (json.status === "OK") {
+                    Swal.fire({
+                        title: "Batch Adjust Selesai!",
+                        text: json.message,
+                        icon: "success"
+                    }).then(() => loadData());
+                } else {
+                    Swal.fire("Gagal", json.message || "Terjadi kesalahan.", "error");
+                }
+            } catch (err) {
+                Swal.fire("Error", err.message, "error");
+            }
+        }
     </script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -741,6 +1124,7 @@ if ($qKlas) {
             <button class="btn-default" onclick="loadData()"><i class="fa-solid fa-arrows-rotate"></i> Filter</button>
         </div>
         <div class="toolbar-right">
+            <button class="btn-warning" id="btn-batch-adjust" onclick="triggerBatchAdjust()" title="Sesuaikan semua selisih pada tanggal SO ini via transaksi Issue Produksi"><i class="fa-solid fa-bolt"></i> Adjust Semua Selisih via Issue</button>
             <button class="btn-primary" onclick="openNewModal()"><i class="fa-solid fa-plus"></i> Input Hasil Opname</button>
             <button class="btn-success" onclick="openImportModal()"><i class="fa-solid fa-file-excel"></i> Import Excel</button>
             <button class="btn-default" onclick="exportExcel()"><i class="fa-solid fa-file-export"></i> Ekspor Excel</button>
@@ -1013,6 +1397,7 @@ if ($qKlas) {
                         <td style="font-size: 10px; color: var(--text-muted);">${escapeHtml(r.set_by || '-')}</td>
                         <td style="text-align: center;">
                             <div style="display:inline-flex; gap: 3px;">
+                                ${selisih !== 0 ? `<button class="btn-sm-action" style="color:#d48806; border-color:#d48806; background:rgba(250,173,20,0.1);" title="⚡ Adjust Otomatis via Issue Produksi" onclick="triggerSingleAdjust('${r.tgl_so}', '${r.kode_barang}', ${selisih}, '${escapeHtml(r.unit || 'PCE')}', ${r.stok}, ${r.aktual})"><i class="fa-solid fa-bolt"></i></button>` : ''}
                                 <button class="btn-sm-action" title="Edit Record" onclick="editRow('${r.tgl_so}', '${r.kode_barang}', '${r.unit}', ${r.stok}, ${r.aktual}, '${(r.note || '').replace(/'/g, "\\'")}')">
                                     <i class="fa-solid fa-pen"></i>
                                 </button>
@@ -1356,6 +1741,165 @@ if ($qKlas) {
         });
 
         document.addEventListener('DOMContentLoaded', loadData);
+        // ⚡ Adjust Otomatis via Issue Produksi (Single Item)
+        async function triggerSingleAdjust(tgl, kode, selisih, unit, stok, aktual) {
+            const isReturn = selisih > 0;
+            const tipeText = isReturn ? "Pemasukan / Pengembalian Produksi (Return)" : "Pengeluaran / Pemakaian di Produksi (WIP)";
+            const tipeAb = isReturn ? "A (Penambahan Stok)" : "B (Pengurangan Stok)";
+            const qtyStr = Math.abs(selisih).toLocaleString("id-ID", {minimumFractionDigits: 2});
+
+            const result = await Swal.fire({
+                title: "⚡ Adjust via Issue Produksi?",
+                html: `
+                    <div style="text-align:left; font-size:11.5px; line-height:1.6; background:rgba(24,144,255,0.05); border:1px solid rgba(24,144,255,0.2); border-radius:6px; padding:12px 14px;">
+                        <div><b>Kode Barang:</b> <code style="font-size:12px; font-weight:700; color:var(--primary);">${escapeHtml(kode)}</code></div>
+                        <div><b>Tanggal SO:</b> ${tgl}</div>
+                        <div><b>Stok Sistem:</b> ${Number(stok).toLocaleString("id-ID", {minimumFractionDigits:2})} ${unit}</div>
+                        <div><b>Stok Fisik SO:</b> ${Number(aktual).toLocaleString("id-ID", {minimumFractionDigits:2})} ${unit}</div>
+                        <div style="margin-top:6px; padding-top:6px; border-top:1px dashed #d9d9d9;">
+                            <b>Selisih Yang Disesuaikan:</b> <span style="font-weight:700; color:${isReturn ? "var(--warning)" : "var(--danger)"};">${selisih > 0 ? "+" : ""}${selisih} ${unit}</span>
+                        </div>
+                    </div>
+                    <div style="margin-top:12px; font-size:11px; text-align:left;">
+                        Sistem akan membuat transaksi Issue:
+                        <ul style="margin:4px 0 0 16px; padding:0;">
+                            <li>Tipe Mutasi: <b>${tipeAb}</b> (${tipeText})</li>
+                            <li>Jumlah: <b>${qtyStr} ${unit}</b></li>
+                            <li>Tgl Transaksi: <b>${tgl}</b></li>
+                            <li style="color:var(--success); font-weight:600;"><i class="fa-solid fa-shield-halved"></i> Dokumen pabean (BC 2.3/4.0/2.7) tetap 100% utuh tanpa diubah.</li>
+                        </ul>
+                    </div>
+                `,
+                icon: "question",
+                showCancelButton: true,
+                confirmButtonColor: "#faad14",
+                cancelButtonColor: "#8c8c8c",
+                confirmButtonText: "<i class=\"fa-solid fa-bolt\"></i> Ya, Buat Issue Sekarang",
+                cancelButtonText: "Batal"
+            });
+
+            if (!result.isConfirmed) return;
+
+            Swal.fire({
+                title: "Memproses Penyesuaian...",
+                text: "Membuat dokumen Issue Produksi di sistem...",
+                allowOutsideClick: false,
+                didOpen: () => Swal.showLoading()
+            });
+
+            try {
+                const formData = new FormData();
+                formData.append("tgl_so", tgl);
+                formData.append("kode_barang", kode);
+                formData.append("cmp_id", sessionCmpId);
+
+                const res = await fetch("stok_opname.php?action=adjust_issue", {
+                    method: "POST",
+                    body: formData
+                });
+                const json = await res.json();
+
+                if (json.status === "OK") {
+                    Swal.fire({
+                        title: "Penyesuaian Berhasil!",
+                        html: `
+                            <div style="font-size:12px; text-align:left; line-height:1.6;">
+                                <div><i class="fa-solid fa-check" style="color:var(--success);"></i> Transaksi Issue berhasil di-generate:</div>
+                                <div style="background:rgba(82,196,26,0.08); border:1px solid rgba(82,196,26,0.25); border-radius:4px; padding:8px 12px; margin-top:8px;">
+                                    <div><b>No Bukti:</b> <code>${json.no_bukti}</code></div>
+                                    <div><b>Tipe:</b> ${json.ab === "A" ? "Penerimaan Sisa Produksi (A)" : "Pemakaian Produksi (B)"}</div>
+                                    <div><b>Qty:</b> ${Number(json.qty).toLocaleString("id-ID", {minimumFractionDigits:2})} ${unit}</div>
+                                </div>
+                                <div style="margin-top:8px; color:var(--text-muted); font-size:10.5px;">
+                                    Status Stok Opname telah diperbarui menjadi <b>Sesuai</b> (Selisih 0.00). Saldo IT Inventory pada tanggal tersebut sekarang klop dengan fisik.
+                                </div>
+                            </div>
+                        `,
+                        icon: "success"
+                    }).then(() => loadData());
+                } else {
+                    Swal.fire("Gagal", json.message || "Terjadi kesalahan sistem.", "error");
+                }
+            } catch (err) {
+                Swal.fire("Error", err.message, "error");
+            }
+        }
+
+        // ⚡ Batch Adjust Semua Selisih via Issue Produksi
+        async function triggerBatchAdjust() {
+            const tgl = document.getElementById("filter-tgl").value;
+            if (!tgl) {
+                Swal.fire({
+                    title: "Pilih Tanggal SO",
+                    text: "Silakan pilih salah satu Tanggal SO pada filter dropdown di atas terlebih dahulu.",
+                    icon: "info"
+                });
+                return;
+            }
+
+            const selisihItems = currentData.filter(r => parseFloat(r.selisih) !== 0);
+            if (selisihItems.length === 0) {
+                Swal.fire({
+                    title: "Tidak Ada Selisih",
+                    text: `Semua data Stok Opname pada tanggal ${tgl} sudah sesuai (tidak ada selisih).`,
+                    icon: "success"
+                });
+                return;
+            }
+
+            const result = await Swal.fire({
+                title: "⚡ Batch Adjust Semua Selisih?",
+                html: `
+                    <div style="text-align:left; font-size:11.5px; line-height:1.6;">
+                        Ditemukan sebanyak <b>${selisihItems.length} item</b> yang memiliki selisih pada tanggal <b>${tgl}</b>.<br><br>
+                        Sistem akan otomatis meng-generate transaksi <b>Issue Produksi</b> untuk setiap item berselisih:
+                        <ul style="margin:6px 0 0 16px; padding:0;">
+                            <li>Fisik > Sistem: Otomatis dibuatkan <b>Pengembalian Produksi (Tipe A)</b></li>
+                            <li>Fisik < Sistem: Otomatis dibuatkan <b>Pemakaian Produksi (Tipe B)</b></li>
+                        </ul>
+                    </div>
+                `,
+                icon: "warning",
+                showCancelButton: true,
+                confirmButtonColor: "#faad14",
+                cancelButtonColor: "#8c8c8c",
+                confirmButtonText: `<i class="fa-solid fa-bolt"></i> Ya, Adjust Semua (${selisihItems.length} Item)`,
+                cancelButtonText: "Batal"
+            });
+
+            if (!result.isConfirmed) return;
+
+            Swal.fire({
+                title: "Memproses Batch Adjust...",
+                text: `Menyesuaikan ${selisihItems.length} item via transaksi Issue...`,
+                allowOutsideClick: false,
+                didOpen: () => Swal.showLoading()
+            });
+
+            try {
+                const formData = new FormData();
+                formData.append("tgl_so", tgl);
+                formData.append("cmp_id", sessionCmpId);
+
+                const res = await fetch("stok_opname.php?action=batch_adjust_issue", {
+                    method: "POST",
+                    body: formData
+                });
+                const json = await res.json();
+
+                if (json.status === "OK") {
+                    Swal.fire({
+                        title: "Batch Adjust Selesai!",
+                        text: json.message,
+                        icon: "success"
+                    }).then(() => loadData());
+                } else {
+                    Swal.fire("Gagal", json.message || "Terjadi kesalahan.", "error");
+                }
+            } catch (err) {
+                Swal.fire("Error", err.message, "error");
+            }
+        }
     </script>
 </body>
 </html>

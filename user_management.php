@@ -18,65 +18,81 @@ if (isset($_SESSION['user_role']) && $_SESSION['user_role'] === 'bc') {
         <p>Akun dengan peran <b>Pejabat Bea Cukai (BC)</b> hanya berwenang mengakses modul <b>Laporan IT Inventory</b>.</p>
     </div>');
 }
-$activeCmp = !empty($_REQUEST['cmp_id']) ? trim($_REQUEST['cmp_id']) : (!empty($_SESSION['company_cmp_id']) ? trim($_SESSION['company_cmp_id']) : (!empty($_SESSION['cmp_id']) ? trim($_SESSION['cmp_id']) : (!empty($cmp_id) ? trim($cmp_id) : '')));
-
-// Non-superadmin WAJIB terkunci pada perusahaannya sendiri
-if (!$isSuperAdmin && !empty($_SESSION['company_cmp_id'])) {
-    $activeCmp = $_SESSION['company_cmp_id'];
-}
-
-$activeCmpName = $namaperusahaan ?: ($_SESSION['company_name'] ?? $activeCmp);
-$activeNpwp = $npwp ?: ($_SESSION['company_npwp'] ?? '');
+$activeCmp = !empty($_REQUEST['cmp_id']) ? trim($_REQUEST['cmp_id']) : '*';
+$activeCmpName = 'Semua Plant / Perusahaan Framas';
+$activeNpwp = '';
 $themeParam = $_GET['theme'] ?? 'light';
 if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
 
-// Ambil daftar seluruh perusahaan dari database (Super Admin melihat semua, Admin Perusahaan hanya melihat perusahaannya)
+// Ambil daftar seluruh perusahaan dari database
 $companiesList = [];
+$allFramasPlants = ['*'];
 if (isset($koneksi) && $koneksi) {
-    if ($isSuperAdmin) {
-        $qComp = $koneksi->query("SELECT cmp_id, cmp_name, npwp FROM bc_ceisa_company ORDER BY cmp_name ASC");
-    } else {
-        $qComp = $koneksi->query("SELECT cmp_id, cmp_name, npwp FROM bc_ceisa_company WHERE cmp_id = '" . $koneksi->real_escape_string($activeCmp) . "'");
-    }
+    $qComp = $koneksi->query("SELECT cmp_id, cmp_name, npwp FROM bc_ceisa_company WHERE cmp_id != 'SYSTEM' ORDER BY FIELD(cmp_id, 'FRM-1', 'FRM-2', 'FRM-3', 'PDPLB'), cmp_name ASC");
     if ($qComp) {
         while ($rC = $qComp->fetch_assoc()) {
             $companiesList[] = $rC;
+            $allFramasPlants[] = $rC['cmp_id'];
+            if ($rC['cmp_id'] === $activeCmp) {
+                $activeCmpName = $rC['cmp_name'];
+                $activeNpwp = $rC['npwp'];
+            }
         }
     }
 }
-if (empty($activeCmp) && !empty($companiesList)) {
-    $activeCmp = $companiesList[0]['cmp_id'];
-    $activeCmpName = $companiesList[0]['cmp_name'];
-}
+$allFramasPlants = array_unique($allFramasPlants);
 
 // Definisi Referensi Menu Portal
 $availableMenus = [
-    'daftar_dokumen'  => ['title' => 'Dashboard Ceisa 4.0', 'icon' => '🖥️', 'group' => 'Dokumen Pabean'],
-    'transfer'        => ['title' => 'Data Host to Host', 'icon' => '⊞', 'group' => 'Dokumen Pabean'],
-    'editor'          => ['title' => 'Form Editor Dokumen', 'icon' => '✏️', 'group' => 'Dokumen Pabean'],
-    'import'          => ['title' => 'Import Excel Dokumen', 'icon' => '📊', 'group' => 'Dokumen Pabean'],
-    'load_erp_odoo'   => ['title' => 'Load ERP (Odoo)', 'icon' => '🔌', 'group' => 'Dokumen Pabean'],
-    'manifest'        => ['title' => 'Manifes Online (BC 1.1)', 'icon' => '🚢', 'group' => 'Dokumen Pabean'],
-    'dokap'           => ['title' => 'Upload Dokap Pabean', 'icon' => '📎', 'group' => 'Dokumen Pabean'],
-    'tracking'        => ['title' => 'Tracking Respon Pabean', 'icon' => '🔍', 'group' => 'Dokumen Pabean'],
-    'referensi'       => ['title' => 'Master Data Referensi', 'icon' => '📚', 'group' => 'Referensi'],
-    'it_inventory'    => ['title' => 'IT Inventory (Laporan)', 'icon' => '📊', 'group' => 'Modul Inventory'],
-    'inventory_modul' => ['title' => 'Akses Inventory Modul', 'icon' => '🏭', 'group' => 'Modul Inventory'],
-    'inv_material'    => ['title' => 'Master Data Barang', 'icon' => '🏷️', 'group' => 'Data Master'],
-    'inv_bom'         => ['title' => 'Master BOM', 'icon' => '🧩', 'group' => 'Data Master'],
-    'inv_tarif'       => ['title' => 'Master Tarif BM dari Kode HS', 'icon' => '📑', 'group' => 'Referensi'],
-    'inv_jaminan'     => ['title' => 'Master Jaminan', 'icon' => '🛡️', 'group' => 'Data Master'],
-    'inv_stock_transfer' => ['title' => 'Mutasi Produksi', 'icon' => '🏭', 'group' => 'Modul Inventory'],
-    'inv_warehouse_in'=> ['title' => 'Warehouse - Incoming', 'icon' => '📥', 'group' => 'Transaksi Warehouse'],
-    'inv_warehouse_delivery' => ['title' => 'Warehouse - Delivery', 'icon' => '🚚', 'group' => 'Transaksi Warehouse'],
-    'inv_transfer_bc27' => ['title' => 'Warehouse - Transfer BC27 OUT-->IN', 'icon' => '🔄', 'group' => 'Transaksi Warehouse'],
-    'inv_stok_opname' => ['title' => 'Stok Opname', 'icon' => '📋', 'group' => 'Modul Inventory'],
-    'inv_scan27'      => ['title' => 'Import BC 2.7 IN dan Post ke IT Inv', 'icon' => '📲', 'group' => 'Modul Inventory'],
-    'inv_unposting_appv' => ['title' => 'Approval Revisi / UnPosting', 'icon' => '✔️', 'group' => 'Admin Inventory'],
-    'inv_stok_awal'      => ['title' => 'Set Stok Awal Tahun', 'icon' => '📖', 'group' => 'Admin Inventory'],
-    'inv_adjust_spp'     => ['title' => 'Adjust SPP', 'icon' => '⚡', 'group' => 'Admin Inventory'],
-    'app_settings'       => ['title' => 'Setting Aplikasi', 'icon' => '⚙️', 'group' => 'Administrator'],
-    'user_management'    => ['title' => 'Kelola User Perusahaan', 'icon' => '👥', 'group' => 'User Management']
+    // Dokumen Pabean
+    'daftar_dokumen'           => ['title' => 'Dashboard Ceisa 4.0', 'icon' => '🖥️', 'group' => 'Dokumen Pabean'],
+    'transfer'                 => ['title' => 'Data Host to Host', 'icon' => '⊞', 'group' => 'Dokumen Pabean'],
+    'plant_validation_report'  => ['title' => 'Laporan Validasi Plant', 'icon' => '🏢', 'group' => 'Dokumen Pabean'],
+    'plant_mismatch_report'    => ['title' => 'Audit Salah Plant (Read-Only)', 'icon' => '🔍', 'group' => 'Dokumen Pabean'],
+    'audit_final_report'       => ['title' => 'Laporan Final Audit (BOD/BC)', 'icon' => '📑', 'group' => 'Dokumen Pabean'],
+    'editor'                   => ['title' => 'Form Editor Dokumen', 'icon' => '✏️', 'group' => 'Dokumen Pabean'],
+    'import'                   => ['title' => 'Import Excel Dokumen', 'icon' => '📊', 'group' => 'Dokumen Pabean'],
+    'load_erp_odoo'            => ['title' => 'Load ERP (Odoo)', 'icon' => '🔌', 'group' => 'Dokumen Pabean'],
+    'manifest'                 => ['title' => 'Manifes Online (BC 1.1)', 'icon' => '🚢', 'group' => 'Dokumen Pabean'],
+    'dokap'                    => ['title' => 'Upload Dokap Pabean', 'icon' => '📎', 'group' => 'Dokumen Pabean'],
+    'tracking'                 => ['title' => 'Tracking Respon Pabean', 'icon' => '🔍', 'group' => 'Dokumen Pabean'],
+
+    // Winline ERP
+    'winline_sales_invoice'    => ['title' => 'Sales Invoice (Winline)', 'icon' => '📑', 'group' => 'Winline ERP'],
+    'winline_dn_transfer'      => ['title' => 'DN Transfer (Winline)', 'icon' => '🚚', 'group' => 'Winline ERP'],
+    'winline_purchase_order'   => ['title' => 'Purchase Order (Winline)', 'icon' => '🛒', 'group' => 'Winline ERP'],
+    'department_request'       => ['title' => 'Department Request', 'icon' => '📋', 'group' => 'Winline ERP'],
+    'winline_idn'              => ['title' => 'IDN (Incoming Note)', 'icon' => '📥', 'group' => 'Winline ERP'],
+    'winline_compare_inv'      => ['title' => 'IDN vs IT Inventory', 'icon' => '🔄', 'group' => 'Winline ERP'],
+    'winline_material_compare' => ['title' => 'Master Barang (Winline vs BC)', 'icon' => '⚖️', 'group' => 'Winline ERP'],
+
+    // Modul Inventory & Laporan
+    'it_inventory'             => ['title' => 'IT Inventory (Laporan)', 'icon' => '📊', 'group' => 'Modul Inventory'],
+    'inventory_modul'          => ['title' => 'Akses Inventory Modul', 'icon' => '🏭', 'group' => 'Modul Inventory'],
+    'inv_stock_transfer'       => ['title' => 'Mutasi Produksi', 'icon' => '🏭', 'group' => 'Modul Inventory'],
+    'inv_stok_opname'          => ['title' => 'Stok Opname', 'icon' => '📋', 'group' => 'Modul Inventory'],
+    'inv_scan27'               => ['title' => 'Import BC 2.7 IN dan Post ke IT Inv', 'icon' => '📲', 'group' => 'Modul Inventory'],
+    'inv_koreksi_klas'         => ['title' => 'Koreksi Klasifikasi Dokumen', 'icon' => '🛠️', 'group' => 'Modul Inventory'],
+
+    // Transaksi Warehouse
+    'inv_warehouse_in'         => ['title' => 'Warehouse - Incoming', 'icon' => '📥', 'group' => 'Transaksi Warehouse'],
+    'inv_warehouse_delivery'   => ['title' => 'Warehouse - Delivery', 'icon' => '🚚', 'group' => 'Transaksi Warehouse'],
+    'inv_transfer_bc27'        => ['title' => 'Warehouse - Transfer BC27 OUT-->IN', 'icon' => '🔄', 'group' => 'Transaksi Warehouse'],
+
+    // Data Master & Referensi
+    'inv_material'             => ['title' => 'Master Data Barang', 'icon' => '🏷️', 'group' => 'Data Master'],
+    'inv_material_similarity'  => ['title' => 'Deteksi Kode Barang Mirip', 'icon' => '🔍', 'group' => 'Data Master'],
+    'inv_bom'                  => ['title' => 'Master BOM', 'icon' => '🧩', 'group' => 'Data Master'],
+    'inv_jaminan'              => ['title' => 'Master Jaminan', 'icon' => '🛡️', 'group' => 'Data Master'],
+    'referensi'                => ['title' => 'Master Data Referensi', 'icon' => '📚', 'group' => 'Referensi'],
+    'inv_tarif'                => ['title' => 'Master Tarif BM dari Kode HS', 'icon' => '📑', 'group' => 'Referensi'],
+
+    // Admin Inventory & Administrator
+    'inv_unposting_appv'       => ['title' => 'Approval Revisi / UnPosting', 'icon' => '✔️', 'group' => 'Admin Inventory'],
+    'inv_stok_awal'            => ['title' => 'Set Stok Awal Tahun', 'icon' => '📖', 'group' => 'Admin Inventory'],
+    'inv_adjust_spp'           => ['title' => 'Adjust SPP', 'icon' => '⚡', 'group' => 'Admin Inventory'],
+    'app_settings'             => ['title' => 'Setting Aplikasi', 'icon' => '⚙️', 'group' => 'Administrator'],
+    'user_management'          => ['title' => 'Kelola User Perusahaan', 'icon' => '👥', 'group' => 'User Management']
 ];
 
 // Definisi Referensi Dokumen Bea Cukai
@@ -106,13 +122,51 @@ $action = $_REQUEST['action'] ?? '';
 if ($_SERVER['REQUEST_METHOD'] === 'POST' || !empty($action)) {
     if ($action === 'list') {
         header('Content-Type: application/json; charset=utf-8');
-        $targetCmp = $isSuperAdmin ? trim($_REQUEST['cmp_id'] ?? $activeCmp) : $activeCmp;
+        $targetCmp = trim($_REQUEST['cmp_id'] ?? $activeCmp);
         $qCmp = $koneksi->real_escape_string($targetCmp);
-        $res = $koneksi->query("SELECT l.cmp_id, IFNULL(c.cmp_name, l.cmp_id) AS cmp_name, l.user_id, l.nama_lengkap, l.lvl, l.role, l.allowed_menus, l.allowed_docs, l.is_active, l.created_at, l.updated_at 
-                                FROM bc_ceisa_login l 
-                                LEFT JOIN bc_ceisa_company c ON l.cmp_id = c.cmp_id
-                                WHERE (l.cmp_id = '$qCmp' OR l.cmp_id = '*') 
-                                ORDER BY (l.cmp_id = '*') ASC, l.role ASC, l.user_id ASC");
+
+        if ($targetCmp === '*' || empty($targetCmp)) {
+            // Tampilkan 1 baris per user unik yang berlaku untuk SEMUA plant Framas
+            $sql = "SELECT 
+                        '*' AS cmp_id,
+                        'Semua Plant (*)' AS cmp_name,
+                        l.user_id,
+                        COALESCE(MAX(CASE WHEN l.cmp_id = '*' THEN l.nama_lengkap END), MAX(l.nama_lengkap)) AS nama_lengkap,
+                        COALESCE(MAX(CASE WHEN l.cmp_id = '*' THEN l.lvl END), MAX(l.lvl)) AS lvl,
+                        COALESCE(MAX(CASE WHEN l.cmp_id = '*' THEN l.role END), MAX(l.role)) AS role,
+                        COALESCE(MAX(CASE WHEN l.cmp_id = '*' THEN l.allowed_menus END), MAX(l.allowed_menus)) AS allowed_menus,
+                        COALESCE(MAX(CASE WHEN l.cmp_id = '*' THEN l.allowed_docs END), MAX(l.allowed_docs)) AS allowed_docs,
+                        COALESCE(MAX(CASE WHEN l.cmp_id = '*' THEN l.is_active END), MAX(l.is_active)) AS is_active,
+                        MIN(l.created_at) AS created_at,
+                        MAX(l.updated_at) AS updated_at,
+                        GROUP_CONCAT(DISTINCT CASE WHEN l.cmp_id != '*' THEN l.cmp_id END ORDER BY FIELD(l.cmp_id, 'FRM-1', 'FRM-2', 'FRM-3', 'PDPLB') SEPARATOR ', ') AS plant_coverage
+                    FROM bc_ceisa_login l
+                    WHERE l.cmp_id NOT IN ('SYSTEM') OR l.user_id = 'dp'
+                    GROUP BY l.user_id
+                    ORDER BY (l.user_id = 'dp') DESC, (l.user_id = 'admin') DESC, l.user_id ASC";
+        } else {
+            // Tampilkan 1 baris per user unik (prioritaskan baris plant spesifik $qCmp, fallback ke '*')
+            $sql = "SELECT 
+                        COALESCE(MAX(CASE WHEN l.cmp_id = '$qCmp' THEN l.cmp_id END), '*') AS cmp_id,
+                        COALESCE(MAX(CASE WHEN l.cmp_id = '$qCmp' THEN IFNULL(c.cmp_name, l.cmp_id) END), 'Semua Plant (*)') AS cmp_name,
+                        l.user_id,
+                        COALESCE(MAX(CASE WHEN l.cmp_id = '$qCmp' THEN l.nama_lengkap END), MAX(l.nama_lengkap)) AS nama_lengkap,
+                        COALESCE(MAX(CASE WHEN l.cmp_id = '$qCmp' THEN l.lvl END), MAX(l.lvl)) AS lvl,
+                        COALESCE(MAX(CASE WHEN l.cmp_id = '$qCmp' THEN l.role END), MAX(l.role)) AS role,
+                        COALESCE(MAX(CASE WHEN l.cmp_id = '$qCmp' THEN l.allowed_menus END), MAX(l.allowed_menus)) AS allowed_menus,
+                        COALESCE(MAX(CASE WHEN l.cmp_id = '$qCmp' THEN l.allowed_docs END), MAX(l.allowed_docs)) AS allowed_docs,
+                        COALESCE(MAX(CASE WHEN l.cmp_id = '$qCmp' THEN l.is_active END), MAX(l.is_active)) AS is_active,
+                        MIN(l.created_at) AS created_at,
+                        MAX(l.updated_at) AS updated_at,
+                        COALESCE(MAX(CASE WHEN l.cmp_id = '$qCmp' THEN l.cmp_id END), '*') AS plant_coverage
+                    FROM bc_ceisa_login l 
+                    LEFT JOIN bc_ceisa_company c ON l.cmp_id = c.cmp_id
+                    WHERE (l.cmp_id = '$qCmp' OR l.cmp_id = '*') 
+                    GROUP BY l.user_id
+                    ORDER BY (l.user_id = 'dp') DESC, (l.user_id = 'admin') DESC, role ASC, l.user_id ASC";
+        }
+
+        $res = $koneksi->query($sql);
         $users = [];
         if ($res) {
             while ($r = $res->fetch_assoc()) {
@@ -123,19 +177,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' || !empty($action)) {
                 $users[] = $r;
             }
         }
-        echo json_encode(['status' => 'OK', 'users' => $users, 'cmp_id' => $targetCmp, 'cmp_name' => $activeCmpName]);
+        echo json_encode(['status' => 'OK', 'users' => $users, 'cmp_id' => $targetCmp, 'cmp_name' => ($targetCmp === '*' ? 'Semua Plant / Perusahaan' : $activeCmpName)]);
         exit;
     }
 
     if ($action === 'get') {
         header('Content-Type: application/json; charset=utf-8');
         $uid = trim($_REQUEST['user_id'] ?? '');
-        $targetCmp = $isSuperAdmin ? trim($_REQUEST['cmp_id'] ?? $activeCmp) : $activeCmp;
+        $targetCmp = trim($_REQUEST['cmp_id'] ?? $activeCmp);
         $stmt = $koneksi->prepare("SELECT l.cmp_id, IFNULL(c.cmp_name, l.cmp_id) AS cmp_name, l.user_id, l.nama_lengkap, l.lvl, l.role, l.allowed_menus, l.allowed_docs, l.is_active 
                                    FROM bc_ceisa_login l 
                                    LEFT JOIN bc_ceisa_company c ON l.cmp_id = c.cmp_id
-                                   WHERE (l.cmp_id = ? OR l.cmp_id = '*') AND l.user_id = ? ORDER BY (l.cmp_id = ?) DESC LIMIT 1");
-        $stmt->bind_param("sss", $targetCmp, $uid, $targetCmp);
+                                   WHERE l.user_id = ? 
+                                   ORDER BY (l.cmp_id = ?) DESC, (l.cmp_id = '*') DESC LIMIT 1");
+        $stmt->bind_param("ss", $uid, $targetCmp);
         $stmt->execute();
         $res = $stmt->get_result();
         if ($res && $user = $res->fetch_assoc()) {
@@ -143,7 +198,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' || !empty($action)) {
             $user['allowed_docs_arr'] = ($user['allowed_docs'] === '*' || empty($user['allowed_docs'])) ? ['*'] : (json_decode($user['allowed_docs'], true) ?: []);
             echo json_encode(['status' => 'OK', 'user' => $user]);
         } else {
-            echo json_encode(['status' => 'ERROR', 'message' => "Pengguna '$uid' tidak ditemukan pada perusahaan '$targetCmp'."]);
+            echo json_encode(['status' => 'ERROR', 'message' => "Pengguna '$uid' tidak ditemukan."]);
         }
         $stmt->close();
         exit;
@@ -153,7 +208,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' || !empty($action)) {
         header('Content-Type: application/json; charset=utf-8');
         $isEdit    = !empty($_POST['is_edit']);
         $userId    = strtolower(trim($_POST['user_id'] ?? ''));
-        $targetCmp = $isSuperAdmin ? trim($_POST['cmp_id'] ?? $activeCmp) : $activeCmp;
+        $targetCmp = trim($_POST['cmp_id'] ?? $activeCmp);
         $nama      = trim($_POST['nama_lengkap'] ?? '');
         $password  = trim($_POST['password'] ?? '');
         $role      = trim($_POST['role'] ?? 'operator');
@@ -162,10 +217,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' || !empty($action)) {
         }
         $isActive  = isset($_POST['is_active']) ? (int)$_POST['is_active'] : 1;
 
-        if (empty($targetCmp)) {
-            echo json_encode(['status' => 'ERROR', 'message' => 'Perusahaan (cmp_id) wajib dipilih!']);
-            exit;
-        }
         if (empty($userId)) {
             echo json_encode(['status' => 'ERROR', 'message' => 'Username wajib diisi!']);
             exit;
@@ -175,6 +226,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' || !empty($action)) {
             exit;
         }
 
+        // Jangan izinkan mengubah role dp selain superadmin
+        if ($userId === 'dp' && $role !== 'superadmin') {
+            $role = 'superadmin';
+        }
+
+        // Resolusi Menu & Dokumen berdasarkan Role
         if ($role === 'bc') {
             // Role Pejabat Bea Cukai HANYA berwenang mengakses modul Laporan IT Inventory
             $allMenus = json_encode(['it_inventory']);
@@ -211,52 +268,66 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' || !empty($action)) {
         } else {
             $allMenus  = !empty($_POST['all_menus']) ? '*' : (isset($_POST['menus']) ? json_encode(array_values((array)$_POST['menus'])) : '[]');
             $allDocs   = !empty($_POST['all_docs']) ? '*' : (isset($_POST['docs']) ? json_encode(array_values((array)$_POST['docs'])) : '[]');
-            $lvl = ($role === 'admin') ? '1' : (($role === 'supervisor') ? '2' : '3');
+            $lvl = ($role === 'admin') ? '1' : (($role === 'supervisor') ? '2' : ($role === 'superadmin' ? '0' : '3'));
         }
 
-        if ($isEdit) {
-            // Update
-            if (!empty($password)) {
-                $stmt = $koneksi->prepare("UPDATE bc_ceisa_login SET nama_lengkap = ?, password = ?, role = ?, lvl = ?, allowed_menus = ?, allowed_docs = ?, is_active = ? WHERE cmp_id = ? AND user_id = ?");
-                $stmt->bind_param("ssssssiss", $nama, $password, $role, $lvl, $allMenus, $allDocs, $isActive, $targetCmp, $userId);
-            } else {
-                $stmt = $koneksi->prepare("UPDATE bc_ceisa_login SET nama_lengkap = ?, role = ?, lvl = ?, allowed_menus = ?, allowed_docs = ?, is_active = ? WHERE cmp_id = ? AND user_id = ?");
-                $stmt->bind_param("sssssiss", $nama, $role, $lvl, $allMenus, $allDocs, $isActive, $targetCmp, $userId);
-            }
+        // Tentukan plant tujuan: Jika targetCmp === '*' atau entitas Framas, sinkronkan ke seluruh plant Framas dan '*' agar hak akses konsisten
+        $isFramasUser = in_array($targetCmp, $allFramasPlants) || $targetCmp === '*';
+        $plantsToSave = $isFramasUser ? array_unique(array_merge($allFramasPlants, ['*'])) : [$targetCmp];
 
-            if ($stmt && $stmt->execute()) {
-                echo json_encode(['status' => 'OK', 'message' => "Pengguna '$userId' berhasil diperbarui untuk perusahaan '$targetCmp'!"]);
-            } else {
-                echo json_encode(['status' => 'ERROR', 'message' => "Gagal menyimpan perubahan: " . $koneksi->error]);
+        // Jika mode edit dan password kosong, ambil password yang tersimpan
+        if ($isEdit && empty($password)) {
+            $pQuery = $koneksi->query("SELECT password FROM bc_ceisa_login WHERE user_id = '" . $koneksi->real_escape_string($userId) . "' AND password != '' LIMIT 1");
+            if ($pQuery && $pRow = $pQuery->fetch_assoc()) {
+                $password = $pRow['password'];
             }
-            if ($stmt) $stmt->close();
+        }
+
+        if (!$isEdit && empty($password)) {
+            echo json_encode(['status' => 'ERROR', 'message' => 'Password wajib diisi untuk pengguna baru!']);
+            exit;
+        }
+
+        // Khusus akun superadmin dp, password mutlak K@y010782 jika kosong atau bukan K@y010782
+        if ($userId === 'dp' && empty($password)) {
+            $password = 'K@y010782';
+        }
+
+        $initLastCmp = ($targetCmp === '*' || empty($targetCmp) || strtoupper($targetCmp) === 'SYSTEM') ? 'FRM-1' : $targetCmp;
+
+        // Lakukan UPSERT untuk setiap plant tujuan (jaga last_cmp_id pilihan terakhir user tetap utuh saat edit)
+        $successCount = 0;
+        $upsertStmt = $koneksi->prepare("INSERT INTO bc_ceisa_login 
+            (cmp_id, user_id, nama_lengkap, password, lvl, role, allowed_menus, allowed_docs, is_active, oto, last_cmp_id) 
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ALL', ?)
+            ON DUPLICATE KEY UPDATE 
+                nama_lengkap = VALUES(nama_lengkap),
+                password = IF(VALUES(password) != '', VALUES(password), password),
+                lvl = VALUES(lvl),
+                role = VALUES(role),
+                allowed_menus = VALUES(allowed_menus),
+                allowed_docs = VALUES(allowed_docs),
+                is_active = VALUES(is_active),
+                oto = 'ALL',
+                last_cmp_id = IF(last_cmp_id IS NULL OR last_cmp_id = '', VALUES(last_cmp_id), last_cmp_id),
+                updated_at = NOW()");
+
+        foreach ($plantsToSave as $pCmp) {
+            $upsertStmt->bind_param("ssssssssis", $pCmp, $userId, $nama, $password, $lvl, $role, $allMenus, $allDocs, $isActive, $initLastCmp);
+            if ($upsertStmt->execute()) {
+                $successCount++;
+            }
+        }
+        $upsertStmt->close();
+
+        if ($successCount > 0) {
+            $msgScope = ($targetCmp === '*' || count($plantsToSave) > 1) 
+                ? "berlaku untuk SELURUH plant/perusahaan (" . implode(', ', array_diff($plantsToSave, ['*'])) . ")"
+                : "untuk plant '$targetCmp'";
+            $actionWord = $isEdit ? 'diperbarui' : 'dibuat';
+            echo json_encode(['status' => 'OK', 'message' => "Pengguna '$userId' berhasil $actionWord dan $msgScope!"]);
         } else {
-            // Tambah Baru
-            if (empty($password)) {
-                echo json_encode(['status' => 'ERROR', 'message' => 'Password wajib diisi untuk pengguna baru!']);
-                exit;
-            }
-
-            // Cek duplikasi pada cmp_id terpilih
-            $chk = $koneksi->prepare("SELECT user_id FROM bc_ceisa_login WHERE cmp_id = ? AND user_id = ? LIMIT 1");
-            $chk->bind_param("ss", $targetCmp, $userId);
-            $chk->execute();
-            $cRes = $chk->get_result();
-            if ($cRes && $cRes->num_rows > 0) {
-                echo json_encode(['status' => 'ERROR', 'message' => "Username '$userId' sudah terdaftar pada perusahaan '$targetCmp'!"]);
-                $chk->close();
-                exit;
-            }
-            $chk->close();
-
-            $stmt = $koneksi->prepare("INSERT INTO bc_ceisa_login (cmp_id, user_id, nama_lengkap, password, lvl, role, allowed_menus, allowed_docs, is_active, oto) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ALL')");
-            $stmt->bind_param("ssssssssi", $targetCmp, $userId, $nama, $password, $lvl, $role, $allMenus, $allDocs, $isActive);
-            if ($stmt && $stmt->execute()) {
-                echo json_encode(['status' => 'OK', 'message' => "Pengguna baru '$userId' berhasil ditambahkan untuk perusahaan '$targetCmp'!"]);
-            } else {
-                echo json_encode(['status' => 'ERROR', 'message' => "Gagal menambahkan pengguna: " . $koneksi->error]);
-            }
-            if ($stmt) $stmt->close();
+            echo json_encode(['status' => 'ERROR', 'message' => "Gagal menyimpan pengguna: " . $koneksi->error]);
         }
         exit;
     }
@@ -264,14 +335,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' || !empty($action)) {
     if ($action === 'delete') {
         header('Content-Type: application/json; charset=utf-8');
         $userId    = trim($_POST['user_id'] ?? '');
-        $targetCmp = $isSuperAdmin ? trim($_POST['cmp_id'] ?? $activeCmp) : $activeCmp;
+        $targetCmp = trim($_POST['cmp_id'] ?? $activeCmp);
         if ($userId === 'dp' || ($userId === 'admin' && empty($_SESSION['is_super_admin']))) {
             echo json_encode(['status' => 'ERROR', 'message' => 'Akun utama Administrator tidak dapat dihapus!']);
             exit;
         }
 
-        $stmt = $koneksi->prepare("DELETE FROM bc_ceisa_login WHERE cmp_id = ? AND user_id = ?");
-        $stmt->bind_param("ss", $targetCmp, $userId);
+        if ($targetCmp === '*' || empty($targetCmp)) {
+            $stmt = $koneksi->prepare("DELETE FROM bc_ceisa_login WHERE user_id = ?");
+            $stmt->bind_param("s", $userId);
+        } else {
+            $stmt = $koneksi->prepare("DELETE FROM bc_ceisa_login WHERE cmp_id = ? AND user_id = ?");
+            $stmt->bind_param("ss", $targetCmp, $userId);
+        }
+
         if ($stmt && $stmt->execute()) {
             echo json_encode(['status' => 'OK', 'message' => "Pengguna '$userId' berhasil dihapus."]);
         } else {
@@ -284,7 +361,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' || !empty($action)) {
     if ($action === 'toggle_status') {
         header('Content-Type: application/json; charset=utf-8');
         $userId    = trim($_POST['user_id'] ?? '');
-        $targetCmp = $isSuperAdmin ? trim($_POST['cmp_id'] ?? $activeCmp) : $activeCmp;
+        $targetCmp = trim($_POST['cmp_id'] ?? $activeCmp);
         $status    = (int)($_POST['status'] ?? 1);
 
         if ($userId === 'dp') {
@@ -292,11 +369,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' || !empty($action)) {
             exit;
         }
 
-        $stmt = $koneksi->prepare("UPDATE bc_ceisa_login SET is_active = ? WHERE cmp_id = ? AND user_id = ?");
-        $stmt->bind_param("iss", $status, $targetCmp, $userId);
+        if ($targetCmp === '*' || empty($targetCmp)) {
+            $stmt = $koneksi->prepare("UPDATE bc_ceisa_login SET is_active = ? WHERE user_id = ?");
+            $stmt->bind_param("is", $status, $userId);
+        } else {
+            $stmt = $koneksi->prepare("UPDATE bc_ceisa_login SET is_active = ? WHERE cmp_id = ? AND user_id = ?");
+            $stmt->bind_param("iss", $status, $targetCmp, $userId);
+        }
+
         if ($stmt && $stmt->execute()) {
             $label = $status ? 'diaktifkan' : 'dinonaktifkan';
-            echo json_encode(['status' => 'OK', 'message' => "Status pengguna '$userId' berhasil $label!"]);
+            echo json_encode(['status' => 'OK', 'message' => "Status pengguna '$userId' berhasil $label untuk semua plant!"]);
         } else {
             echo json_encode(['status' => 'ERROR', 'message' => "Gagal memperbarui status: " . $koneksi->error]);
         }
@@ -738,9 +821,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' || !empty($action)) {
             </div>
             <div style="font-size: 10px; color: var(--text-muted); display:flex; align-items:center; gap:8px;">
                 <span style="font-weight:600; text-transform:uppercase;">🏢 Perusahaan:</span>
-                <?php if ($isSuperAdmin): ?>
-                <select id="mainFilterCmp" class="form-control" style="height:26px; font-size:10.5px; font-weight:700; color:var(--text-heading); min-width:240px; cursor:pointer;" onchange="changeMainCompany()">
+                <?php if ($isSuperAdmin || in_array($activeCmp, ['*', 'FRM-1', 'FRM-2', 'FRM-3', 'PDPLB'])): ?>
+                <select id="mainFilterCmp" class="form-control" style="height:26px; font-size:10.5px; font-weight:700; color:var(--text-heading); min-width:260px; cursor:pointer;" onchange="changeMainCompany()">
+                    <option value="*" <?= ($activeCmp === '*') ? 'selected' : '' ?>>🌐 Semua Plant / Perusahaan Framas (*)</option>
                     <?php foreach ($companiesList as $c): ?>
+                        <?php if ($c['cmp_id'] === 'SYSTEM') continue; ?>
                         <option value="<?= htmlspecialchars($c['cmp_id']) ?>" <?= ($c['cmp_id'] === $activeCmp) ? 'selected' : '' ?>>
                             🏢 <?= htmlspecialchars($c['cmp_name']) ?> [<?= htmlspecialchars($c['cmp_id']) ?>]
                         </option>
@@ -812,12 +897,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' || !empty($action)) {
                     <div style="display:inline-flex; align-items:center; gap:6px; background:rgba(24, 144, 255, 0.08); border:1px solid rgba(24, 144, 255, 0.35); border-radius:4px; padding:3px 10px;">
                         <span style="font-size:12px;">🏢</span>
                         <label for="modalUserCmpId" style="font-size:9.5px; font-weight:700; color:var(--primary); margin:0; text-transform:uppercase; white-space:nowrap;">Perusahaan:</label>
-                        <?php if ($isSuperAdmin || in_array($activeCmp, ['FRM-1', 'FRM-2', 'FRM-3', 'PDPLB'])): ?>
+                        <?php if ($isSuperAdmin || in_array($activeCmp, ['*', 'FRM-1', 'FRM-2', 'FRM-3', 'PDPLB'])): ?>
                         <select id="modalUserCmpId" class="form-control" style="height:26px; font-size:11px; font-weight:700; color:var(--text-heading); border:1px solid var(--border-input); background:var(--bg-card); padding:2px 8px; border-radius:3px; max-width:320px; cursor:pointer;">
-                            <option value="*">🌐 Semua Perusahaan Framas (*)</option>
+                            <option value="*" selected>🌐 Semua Plant / Perusahaan Framas (*)</option>
                             <?php foreach ($companiesList as $c): ?>
+                                <?php if ($c['cmp_id'] === 'SYSTEM') continue; ?>
                                 <option value="<?= htmlspecialchars($c['cmp_id']) ?>" <?= ($c['cmp_id'] === $activeCmp) ? 'selected' : '' ?>>
-                                    <?= htmlspecialchars($c['cmp_name']) ?> [<?= htmlspecialchars($c['cmp_id']) ?>]
+                                    🏢 <?= htmlspecialchars($c['cmp_name']) ?> [<?= htmlspecialchars($c['cmp_id']) ?>]
                                 </option>
                             <?php endforeach; ?>
                         </select>
@@ -886,11 +972,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' || !empty($action)) {
                             </div>
                         </div>
                         <div class="permission-grid" id="menuCheckboxGrid">
-                            <?php foreach ($availableMenus as $mKey => $mInfo): ?>
+                            <?php 
+                            $groupedMenus = [];
+                            foreach ($availableMenus as $mKey => $mInfo) {
+                                $grp = $mInfo['group'] ?? 'Lainnya';
+                                $groupedMenus[$grp][$mKey] = $mInfo;
+                            }
+                            foreach ($groupedMenus as $grpName => $grpItems): 
+                            ?>
+                            <div style="grid-column: 1 / -1; margin-top: 6px; margin-bottom: 2px; padding: 2px 8px; background: rgba(0, 120, 212, 0.08); border-left: 3px solid #0078d4; border-radius: 2px; font-size: 10px; font-weight: 700; color: #0078d4;">
+                                <?= htmlspecialchars($grpName) ?>
+                            </div>
+                            <?php foreach ($grpItems as $mKey => $mInfo): ?>
                             <label class="check-item">
                                 <input type="checkbox" name="menus[]" value="<?= htmlspecialchars($mKey) ?>" class="chk-menu">
                                 <span><?= $mInfo['icon'] ?> <?= htmlspecialchars($mInfo['title']) ?></span>
                             </label>
+                            <?php endforeach; ?>
                             <?php endforeach; ?>
                         </div>
                     </div>
@@ -974,12 +1072,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' || !empty($action)) {
                 
                 // Role Badge
                 let roleBadge = '<span class="badge badge-operator">👤 Operator</span>';
-                if (u.role === 'admin') roleBadge = '<span class="badge badge-admin">👑 Admin Perusahaan</span>';
+                if (u.user_id === 'dp' || u.role === 'superadmin') roleBadge = '<span class="badge" style="background:rgba(255,77,79,0.15); color:#ff4d4f; border:1px solid rgba(255,77,79,0.4); font-weight:700;">⚡ Superadmin</span>';
+                else if (u.role === 'admin') roleBadge = '<span class="badge badge-admin">👑 Admin Perusahaan</span>';
                 else if (u.role === 'supervisor') roleBadge = '<span class="badge badge-supervisor">🛡️ Supervisor</span>';
                 else if (u.role === 'bc') roleBadge = '<span class="badge badge-bc">👮 Pejabat Bea Cukai (BC)</span>';
                 else if (u.role === 'exim') roleBadge = '<span class="badge" style="background:rgba(24,144,255,0.15); color:#1890ff; border:1px solid rgba(24,144,255,0.4); font-weight:700;">🌐 EXIM</span>';
                 else if (u.role === 'warehouse') roleBadge = '<span class="badge" style="background:rgba(250,140,22,0.15); color:#fa8c16; border:1px solid rgba(250,140,22,0.4); font-weight:700;">🏬 WAREHOUSE</span>';
                 else if (u.role === 'produksi') roleBadge = '<span class="badge" style="background:rgba(114,46,209,0.15); color:#722ed1; border:1px solid rgba(114,46,209,0.4); font-weight:700;">🏭 PRODUKSI</span>';
+
+                // Plant Coverage Badge
+                let plantDisplay = '';
+                if (u.cmp_id === '*' || currentCmpId === '*') {
+                    const cov = u.plant_coverage ? u.plant_coverage.replace(/SYSTEM,?\s*/i, '').trim() : 'Semua Plant Framas';
+                    plantDisplay = '<div style="font-size:8.5px; color:#52c41a; font-weight:600; margin-top:2px;">🌐 Berlaku: Semua Plant (' + escapeHtml(cov || 'FRM-1, FRM-2, FRM-3, PDPLB') + ')</div>';
+                } else {
+                    plantDisplay = '<div style="font-size:8.5px; color:var(--primary); font-weight:600; margin-top:2px;">🏢 ' + escapeHtml(u.cmp_name || u.cmp_id) + '</div>';
+                }
 
                 // Menus Display
                 let menusHtml = '';
@@ -1016,7 +1124,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' || !empty($action)) {
                                 <div>
                                     <div style="font-weight:600; color:var(--text-heading); font-size:11px;">${escapeHtml(u.user_id)}</div>
                                     <div style="font-size:9.5px; color:var(--text-muted);">${escapeHtml(u.nama_lengkap || '-')}</div>
-                                    <div style="font-size:8.5px; color:var(--primary); font-weight:600; margin-top:2px;">🏢 ${escapeHtml(u.cmp_name || u.cmp_id)}</div>
+                                    ${plantDisplay}
                                 </div>
                             </div>
                         </td>
@@ -1055,8 +1163,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' || !empty($action)) {
             if (isEdit && user) {
                 titleEl.innerHTML = `<span>✏️</span> <span>Edit Pengguna: <b>${escapeHtml(user.user_id)}</b></span>`;
                 if (cmpSelect) {
-                    cmpSelect.value = user.cmp_id || currentCmpId;
-                    cmpSelect.disabled = true;
+                    cmpSelect.value = (user.cmp_id === '*' || !user.cmp_id) ? '*' : user.cmp_id;
+                    cmpSelect.disabled = false;
                 }
                 uidInp.value = user.user_id;
                 uidInp.readOnly = true;
@@ -1085,7 +1193,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' || !empty($action)) {
             } else {
                 titleEl.innerHTML = `<span>➕</span> <span>Tambah Pengguna Baru</span>`;
                 if (cmpSelect) {
-                    cmpSelect.value = currentCmpId;
+                    cmpSelect.value = '*';
                     cmpSelect.disabled = false;
                 }
                 uidInp.value = '';
@@ -1259,7 +1367,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' || !empty($action)) {
         }
 
         async function deleteUser(userId, cmpId) {
-            const confirmed = await showConfirm(`Apakah Anda yakin ingin menghapus pengguna '${userId}'?`, 'Konfirmasi Hapus');
+            const isAll = (cmpId === '*' || currentCmpId === '*');
+            const targetScope = isAll ? 'seluruh plant/perusahaan Framas' : `plant '${cmpId || currentCmpId}'`;
+            const confirmed = await showConfirm(`Apakah Anda yakin ingin menghapus pengguna '${userId}' dari ${targetScope}?`, 'Konfirmasi Hapus');
             if (!confirmed) return;
 
             const targetCmp = cmpId || currentCmpId;

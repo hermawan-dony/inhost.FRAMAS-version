@@ -38,15 +38,65 @@ if (empty($filterCmp) && !empty($selectedAjuParam) && isset($koneksi) && $koneks
 if (!empty($filterCmp) && function_exists('ceisa_switch_company_db')) {
     ceisa_switch_company_db($filterCmp);
 }
+if (!function_exists('ceisa_is_strict_material_check')) {
+    function ceisa_is_strict_material_check($conn, $cmp) {
+        if (!$conn || empty($cmp)) return false;
+        $esc = $conn->real_escape_string($cmp);
+        try {
+            $q = $conn->query("SELECT IFNULL(IS_INV, 1) as IS_INV, IFNULL(strict_material_code, 1) as strict_material_code FROM bc_ceisa_company WHERE cmp_id = '$esc' LIMIT 1");
+            if ($q && $r = $q->fetch_assoc()) {
+                return ((int)$r['IS_INV'] === 1 && (int)$r['strict_material_code'] === 1);
+            }
+        } catch (\Throwable $e) {
+            try {
+                $q = $conn->query("SELECT IFNULL(IS_INV, 1) as IS_INV FROM bc_ceisa_company WHERE cmp_id = '$esc' LIMIT 1");
+                if ($q && $r = $q->fetch_assoc()) {
+                    return ((int)$r['IS_INV'] === 1);
+                }
+            } catch (\Throwable $e2) {}
+        }
+        return false;
+    }
+}
+
 $companyErpName = '-';
 $companyRoles = 'tpb';
 $companyAllowedDocsStr = null;
+$companyIsInv = 1;
+$companyStrictMaterialCode = 1;
 if (!empty($filterCmp) && isset($koneksi) && $koneksi) {
-    $qErp = $koneksi->query("SELECT ERP_Name, IFNULL(company_roles, 'tpb') AS company_roles, allowed_docs FROM bc_ceisa_company WHERE cmp_id = '" . $koneksi->real_escape_string($filterCmp) . "' LIMIT 1");
-    if ($qErp && $rErp = $qErp->fetch_assoc()) {
-        $companyErpName = trim($rErp['ERP_Name'] ?? '-');
-        $companyRoles = trim($rErp['company_roles'] ?? 'tpb');
-        $companyAllowedDocsStr = $rErp['allowed_docs'] ?? null;
+    try {
+        $qErp = $koneksi->query("SELECT ERP_Name, IFNULL(company_roles, 'tpb') AS company_roles, allowed_docs, IFNULL(IS_INV, 1) AS IS_INV, IFNULL(strict_material_code, 1) AS strict_material_code FROM bc_ceisa_company WHERE cmp_id = '" . $koneksi->real_escape_string($filterCmp) . "' LIMIT 1");
+        if ($qErp && $rErp = $qErp->fetch_assoc()) {
+            $companyErpName = trim($rErp['ERP_Name'] ?? '-');
+            $companyRoles = trim($rErp['company_roles'] ?? 'tpb');
+            $companyAllowedDocsStr = $rErp['allowed_docs'] ?? null;
+            $companyIsInv = (int)($rErp['IS_INV'] ?? 1);
+            $companyStrictMaterialCode = (int)($rErp['strict_material_code'] ?? 1);
+        }
+    } catch (\Throwable $e) {
+        try {
+            $qErp = $koneksi->query("SELECT ERP_Name, IFNULL(company_roles, 'tpb') AS company_roles, allowed_docs, IFNULL(IS_INV, 1) AS IS_INV FROM bc_ceisa_company WHERE cmp_id = '" . $koneksi->real_escape_string($filterCmp) . "' LIMIT 1");
+            if ($qErp && $rErp = $qErp->fetch_assoc()) {
+                $companyErpName = trim($rErp['ERP_Name'] ?? '-');
+                $companyRoles = trim($rErp['company_roles'] ?? 'tpb');
+                $companyAllowedDocsStr = $rErp['allowed_docs'] ?? null;
+                $companyIsInv = (int)($rErp['IS_INV'] ?? 1);
+                $companyStrictMaterialCode = 1;
+            }
+        } catch (\Throwable $e2) {}
+    }
+}
+$isStrictMaterialCode = ($companyIsInv === 1 && $companyStrictMaterialCode === 1);
+$initialValidMaterialCodes = [];
+if (isset($koneksi) && $koneksi) {
+    $escCmp = $koneksi->real_escape_string($filterCmp);
+    $cmpMatFilter = !empty($escCmp) ? "AND (cmp_id = '$escCmp' OR cmp_id = '')" : "";
+    $qMatCodes = $koneksi->query("SELECT UPPER(TRIM(KODE_BARANG)) as kb FROM bc_material WHERE (AKTIF = 1 OR AKTIF IS NULL OR AKTIF = 'Y' OR AKTIF = '1') $cmpMatFilter");
+    if ($qMatCodes) {
+        while ($rmc = $qMatCodes->fetch_assoc()) {
+            if (!empty($rmc['kb'])) $initialValidMaterialCodes[] = $rmc['kb'];
+        }
     }
 }
 $isErpConfigured = (!empty($companyErpName) && $companyErpName !== '-' && strtoupper($companyErpName) !== 'NONE');
@@ -457,6 +507,7 @@ if ($action === 'get_config_aju') {
     $qSet = $koneksi->query("SELECT * FROM bc_ceisa_setaju WHERE cmp_id = '$escCmp' AND (bc = '$escBc' OR bc = '$escBc2') ORDER BY IF(bc = '$escBc', 0, 1) LIMIT 1");
     $isSaved = false;
     if ($qSet && $rSet = $qSet->fetch_assoc()) {
+        $rSet = array_change_key_case($rSet, CASE_LOWER);
         $isSaved = true;
         $a = $rSet['a'];
         $b = $rSet['b'];
@@ -640,8 +691,9 @@ if ($action === 'get_latest_aju_defaults') {
 
 // 2. Simpan Konfigurasi Penomoran AJU & Default Header ke bc_ceisa_setaju
 if ($action === 'save_config_aju') {
+    while (ob_get_level()) { ob_end_clean(); }
     header('Content-Type: application/json; charset=utf-8');
-    $cmpId       = trim($_POST['cmp_id'] ?? '');
+    $cmpId       = trim($_POST['cmp_id'] ?? ($_GET['cmp_id'] ?? ''));
     if (empty($cmpId)) {
         $cmpId   = trim($_SESSION['company_cmp_id'] ?? ($_SESSION['cmp_id'] ?? ($filterCmp ?? '')));
     }
@@ -680,6 +732,18 @@ if ($action === 'save_config_aju') {
     $bc2 = substr(str_pad($bcClean, 2, '0', STR_PAD_LEFT), 0, 2);
     $escBc2 = $koneksi->real_escape_string($bc2);
 
+    // Auto-heal kolom bc_ceisa_setaju jika belum lengkap
+    $chkColKantor = $koneksi->query("SHOW COLUMNS FROM bc_ceisa_setaju LIKE 'kode_kantor'");
+    if ($chkColKantor && $chkColKantor->num_rows === 0) {
+        @$koneksi->query("ALTER TABLE bc_ceisa_setaju 
+            ADD COLUMN kode_kantor VARCHAR(10) NULL,
+            ADD COLUMN kode_jenis_tpb VARCHAR(10) NULL,
+            ADD COLUMN kode_tujuan_pengiriman VARCHAR(10) NULL,
+            ADD COLUMN kode_tujuan_pemasukan VARCHAR(10) NULL,
+            ADD COLUMN kode_tujuan_pengeluaran VARCHAR(10) NULL,
+            ADD COLUMN kode_valuta VARCHAR(10) NULL");
+    }
+
     $qCheck = $koneksi->query("SELECT cmp_id, bc FROM bc_ceisa_setaju WHERE cmp_id = '$escCmp' AND (bc = '$escBc' OR bc = '$escBc2') LIMIT 1");
     if ($qCheck && $qCheck->num_rows > 0) {
         $sql = "UPDATE bc_ceisa_setaju SET
@@ -710,10 +774,29 @@ if ($action === 'save_config_aju') {
 
 // 2b. Ambil Default Header untuk Dokumen Aktif
 if ($action === 'get_header_defaults') {
+    while (ob_get_level()) { ob_end_clean(); }
     header('Content-Type: application/json; charset=utf-8');
-    $cmpId   = trim($_GET['cmp_id'] ?? '');
-    if (empty($cmpId)) {
+    $nomorAju = trim($_GET['nomor_aju'] ?? ($_POST['nomor_aju'] ?? ''));
+    $cmpId   = trim($_GET['cmp_id'] ?? ($_POST['cmp_id'] ?? ''));
+
+    if (!empty($nomorAju)) {
+        $escAju = $koneksi->real_escape_string($nomorAju);
+        $qAju = $koneksi->query("SELECT cmp_id, kode_dokumen FROM bc_ceisa_header WHERE nomor_aju = '$escAju' LIMIT 1");
+        if ($qAju && $rAju = $qAju->fetch_assoc()) {
+            if (empty($cmpId) || $cmpId === 'SYSTEM' || $cmpId === '*') {
+                $cmpId = trim($rAju['cmp_id']);
+            }
+            if (empty($_GET['kode_dokumen']) && !empty($rAju['kode_dokumen'])) {
+                $_GET['kode_dokumen'] = $rAju['kode_dokumen'];
+            }
+        }
+    }
+
+    if (empty($cmpId) || $cmpId === 'SYSTEM' || $cmpId === '*') {
         $cmpId = trim($_SESSION['company_cmp_id'] ?? ($_SESSION['cmp_id'] ?? ($filterCmp ?? '')));
+    }
+    if (empty($cmpId) || $cmpId === 'SYSTEM' || $cmpId === '*') {
+        $cmpId = 'FRM-1';
     }
     $kodeBc  = trim($_GET['kode_dokumen'] ?? '23');
     $cleanBc = preg_replace('/[^0-9]/', '', $kodeBc);
@@ -727,7 +810,15 @@ if ($action === 'get_header_defaults') {
     $comp = $qCmp ? $qCmp->fetch_assoc() : [];
 
     $qSet = $koneksi->query("SELECT * FROM bc_ceisa_setaju WHERE cmp_id = '$escCmp' AND (bc = '$escBc' OR bc = '$escBc2') ORDER BY IF(bc = '$escBc', 0, 1) LIMIT 1");
-    $rSet = ($qSet && $qSet->num_rows > 0) ? $qSet->fetch_assoc() : [];
+    $rSet = ($qSet && $qSet->num_rows > 0) ? array_change_key_case($qSet->fetch_assoc(), CASE_LOWER) : [];
+
+    // Fallback jika cmp_id belum memiliki konfigurasi setaju spesifik
+    if (empty($rSet['nama_ttd'])) {
+        $qSetAny = $koneksi->query("SELECT * FROM bc_ceisa_setaju WHERE (bc = '$escBc' OR bc = '$escBc2') AND nama_ttd IS NOT NULL AND nama_ttd != '' ORDER BY IF(cmp_id = 'FRM-1', 0, 1) LIMIT 1");
+        if ($qSetAny && $rSetAny = $qSetAny->fetch_assoc()) {
+            $rSet = array_change_key_case($rSetAny, CASE_LOWER);
+        }
+    }
 
     // Cari nilai dari AJU Terakhir sebagai fallback cerdas
     $whereBc = "(a.kode_dokumen = '$escBc' OR a.kode_dokumen = '$escBc2'";
@@ -1648,7 +1739,7 @@ if ($action === 'create_new_aju') {
     }
 
     $qSet = $koneksi->query("SELECT * FROM bc_ceisa_setaju WHERE cmp_id = '$escCmp' AND (bc = '$escBc' OR bc = '$escBc2') ORDER BY IF(bc = '$escBc', 0, 1) LIMIT 1");
-    $rSet = ($qSet && $qSet->num_rows > 0) ? $qSet->fetch_assoc() : null;
+    $rSet = ($qSet && $qSet->num_rows > 0) ? array_change_key_case($qSet->fetch_assoc(), CASE_LOWER) : null;
 
     if (!$rSet) {
         $a = !empty($comp['kode_kantor']) ? substr(preg_replace('/[^0-9]/', '', $comp['kode_kantor']), 0, 4) : '0000';
@@ -2041,9 +2132,22 @@ if ($action === 'set_last_bc') {
 }
 
 if ($action === 'load_all') {
+    while (ob_get_level()) { ob_end_clean(); }
     header('Content-Type: application/json; charset=utf-8');
     $nomor_aju = trim($_REQUEST['nomor_aju'] ?? ($_GET['nomor_aju'] ?? ''));
     $requestedBc = trim($_REQUEST['kode_dokumen'] ?? ($_GET['kode_dokumen'] ?? $defaultSelectedBc));
+    $cleanBc = preg_replace('/[^0-9]/', '', $requestedBc);
+    if (empty($cleanBc)) $cleanBc = '23';
+
+    if (!empty($nomor_aju)) {
+        $qDocBc = $koneksi->query("SELECT kode_dokumen, cmp_id FROM bc_ceisa_header WHERE nomor_aju = '" . $koneksi->real_escape_string($nomor_aju) . "' LIMIT 1");
+        if ($qDocBc && $rDocBc = $qDocBc->fetch_assoc()) {
+            if (!empty($rDocBc['kode_dokumen'])) {
+                $requestedBc = trim($rDocBc['kode_dokumen']);
+                $cleanBc = preg_replace('/[^0-9]/', '', $requestedBc) ?: '23';
+            }
+        }
+    }
 
     $response = [
         'status' => 'OK',
@@ -2092,7 +2196,7 @@ if ($action === 'load_all') {
         $comp = ($qCmp && $qCmp->num_rows > 0) ? $qCmp->fetch_assoc() : [];
 
         $qSet = $koneksi->query("SELECT * FROM bc_ceisa_setaju WHERE cmp_id = '$escCmp' AND (bc = '$escBc' OR bc = '$escBc2') ORDER BY IF(bc = '$escBc', 0, 1) LIMIT 1");
-        $rSet = ($qSet && $qSet->num_rows > 0) ? $qSet->fetch_assoc() : [];
+        $rSet = ($qSet && $qSet->num_rows > 0) ? array_change_key_case($qSet->fetch_assoc(), CASE_LOWER) : [];
 
         // Fallback cerdas ke AJU Terakhir
         $whereBc = "(a.kode_dokumen = '$escBc' OR a.kode_dokumen = '$escBc2'";
@@ -2148,6 +2252,41 @@ if ($action === 'load_all') {
                         }
                     }
                     unset($v);
+
+                    if ($key === 'header' && !empty($row)) {
+                        $cmpHdr = !empty($row['cmp_id']) ? $row['cmp_id'] : $activeCmp;
+                        if (empty($cmpHdr) || $cmpHdr === 'SYSTEM' || $cmpHdr === '*') $cmpHdr = 'FRM-1';
+                        $bcHdr = preg_replace('/[^0-9]/', '', $row['kode_dokumen'] ?? $requestedBc);
+                        $bcHdr2 = substr(str_pad($bcHdr, 2, '0', STR_PAD_LEFT), 0, 2);
+
+                        // Auto-heal nilai TTD jika belum terisi di database
+                        if (empty($row['nama_pernyataan']) || empty($row['kota_pernyataan'])) {
+                            $qSet = $koneksi->query("SELECT * FROM bc_ceisa_setaju WHERE cmp_id = '$cmpHdr' AND (bc = '$bcHdr' OR bc = '$bcHdr2') ORDER BY IF(bc = '$bcHdr', 0, 1) LIMIT 1");
+                            if (!$qSet || $qSet->num_rows === 0) {
+                                $qSet = $koneksi->query("SELECT * FROM bc_ceisa_setaju WHERE (bc = '$bcHdr' OR bc = '$bcHdr2') AND nama_ttd IS NOT NULL AND nama_ttd != '' ORDER BY IF(cmp_id = 'FRM-1', 0, 1) LIMIT 1");
+                            }
+                            if ($qSet && $rSet = $qSet->fetch_assoc()) {
+                                $rSet = array_change_key_case($rSet, CASE_LOWER);
+                                if (empty($row['nama_pernyataan']) && !empty($rSet['nama_ttd'])) {
+                                    $row['nama_pernyataan'] = $rSet['nama_ttd'];
+                                }
+                                if (empty($row['jabatan_pernyataan']) && !empty($rSet['jabatan_ttd'])) {
+                                    $row['jabatan_pernyataan'] = $rSet['jabatan_ttd'];
+                                }
+                                if (empty($row['kota_pernyataan']) && !empty($rSet['kota_ttd'])) {
+                                    $row['kota_pernyataan'] = $rSet['kota_ttd'];
+                                }
+                                if (empty($row['kode_kantor']) && !empty($rSet['kode_kantor'])) {
+                                    $row['kode_kantor'] = $rSet['kode_kantor'];
+                                }
+                                $escNama = $koneksi->real_escape_string($row['nama_pernyataan']);
+                                $escJab  = $koneksi->real_escape_string($row['jabatan_pernyataan'] ?? '');
+                                $escKota = $koneksi->real_escape_string($row['kota_pernyataan']);
+                                $koneksi->query("UPDATE bc_ceisa_header SET nama_pernyataan = '$escNama', jabatan_pernyataan = '$escJab', kota_pernyataan = '$escKota' WHERE nomor_aju = $escaped");
+                            }
+                        }
+                    }
+
                     $response['tables'][$key] = $row;
                 } else {
                     $rows = [];
@@ -2161,39 +2300,53 @@ if ($action === 'load_all') {
                         $rows[] = $r;
                     }
 
-                    // Auto-heal entitas: Standar CEISA 4.0 mewajibkan NPWP 16 DIGIT (kode 6)
+                    // Auto-heal entitas: Standar CEISA 4.0
                     if ($key === 'entitas') {
                         foreach ($rows as &$erow) {
                             $cleanId = preg_replace('/[^0-9]/', '', $erow['nomor_identitas'] ?? '');
                             $currJenis = trim($erow['kode_jenis_identitas'] ?? '');
+                            $kdEnt = trim((string)($erow['kode_entitas'] ?? ''));
+                            $kdNeg = strtoupper(trim((string)($erow['kode_negara'] ?? '')));
+                            $isForeign = ($kdNeg !== '' && $kdNeg !== 'ID') || ($cleanBc === '30' && in_array($kdEnt, ['6', '8'], true));
                             $needsDbUpdate = false;
                             
-                            // Normalisasi nomor identitas 22 digit (akhiran 000000) atau kelebihan digit
-                            if (strlen($cleanId) === 22 && substr($cleanId, -6) === '000000') {
-                                $cleanId = substr($cleanId, 0, 16);
-                                $erow['nomor_identitas'] = $cleanId;
-                                $erow['kode_jenis_identitas'] = '6';
-                                $needsDbUpdate = true;
-                            } elseif (strlen($cleanId) > 16 && substr($cleanId, -6) === '000000') {
-                                $cleanId = substr($cleanId, 0, 16);
-                                $erow['nomor_identitas'] = $cleanId;
-                                $erow['kode_jenis_identitas'] = '6';
-                                $needsDbUpdate = true;
-                            }
-
-                            if (strlen($cleanId) === 15) {
-                                $erow['nomor_identitas'] = '0' . $cleanId;
-                                $erow['kode_jenis_identitas'] = '6';
-                                $needsDbUpdate = true;
-                            } elseif (strlen($cleanId) === 16) {
-                                if ($currJenis !== '6' || $erow['nomor_identitas'] !== $cleanId) {
+                            if (!$isForeign) {
+                                // Entitas Lokal: Standar NPWP 16 Digit (Kode 6)
+                                if (strlen($cleanId) === 22 && substr($cleanId, -6) === '000000') {
+                                    $cleanId = substr($cleanId, 0, 16);
+                                    $erow['nomor_identitas'] = $cleanId;
+                                    $erow['kode_jenis_identitas'] = '6';
+                                    $needsDbUpdate = true;
+                                } elseif (strlen($cleanId) > 16 && substr($cleanId, -6) === '000000') {
+                                    $cleanId = substr($cleanId, 0, 16);
                                     $erow['nomor_identitas'] = $cleanId;
                                     $erow['kode_jenis_identitas'] = '6';
                                     $needsDbUpdate = true;
                                 }
-                            } elseif (empty($currJenis) || $currJenis === '5') {
-                                $erow['kode_jenis_identitas'] = '6';
-                                $needsDbUpdate = true;
+
+                                if (strlen($cleanId) === 15) {
+                                    $erow['nomor_identitas'] = '0' . $cleanId;
+                                    $erow['kode_jenis_identitas'] = '6';
+                                    $needsDbUpdate = true;
+                                } elseif (strlen($cleanId) === 16) {
+                                    if ($currJenis !== '6' || $erow['nomor_identitas'] !== $cleanId) {
+                                        $erow['nomor_identitas'] = $cleanId;
+                                        $erow['kode_jenis_identitas'] = '6';
+                                        $needsDbUpdate = true;
+                                    }
+                                } elseif (empty($currJenis) || $currJenis === '5') {
+                                    $erow['kode_jenis_identitas'] = '6';
+                                    $needsDbUpdate = true;
+                                }
+                            } else {
+                                // Entitas Luar Negeri (Buyer/Consignee BC 3.0 / Non-ID):
+                                // Jangan paksa kode 6 (NPWP 16 Digit) jika NPWP kosong
+                                if (empty($cleanId) || $cleanId === '-') {
+                                    if ($currJenis === '6' || empty($currJenis)) {
+                                        $erow['kode_jenis_identitas'] = '4'; // Lainnya
+                                        $needsDbUpdate = true;
+                                    }
+                                }
                             }
 
                             if ($needsDbUpdate && !empty($nomor_aju)) {
@@ -2204,6 +2357,34 @@ if ($action === 'load_all') {
                             }
                         }
                         unset($erow);
+                    }
+
+                    // Auto-heal Pengangkut jika 0 baris
+                    if ($key === 'pengangkut' && count($rows) === 0 && !empty($nomor_aju)) {
+                        $caraAngkut = ($cleanBc === '30') ? '1' : (in_array($cleanBc, ['40', '41', '25', '27']) ? '3' : '1');
+                        $koneksi->query("INSERT INTO bc_ceisa_pengangkut (cmp_id, nomor_aju, seri, kode_cara_angkut, nama_pengangkut, nomor_pengangkut, kode_bendera, user_id, upd_time) VALUES ('$escCmp', $escaped, 1, '$caraAngkut', '-', '-', 'ID', 'AUTO_HEAL', NOW())");
+                        $rows[] = [
+                            'cmp_id' => $activeCmp,
+                            'nomor_aju' => $nomor_aju,
+                            'seri' => 1,
+                            'kode_cara_angkut' => $caraAngkut,
+                            'nama_pengangkut' => '-',
+                            'nomor_pengangkut' => '-',
+                            'kode_bendera' => 'ID'
+                        ];
+                    }
+
+                    // Auto-heal Kemasan jika 0 baris
+                    if ($key === 'kemasan' && count($rows) === 0 && !empty($nomor_aju)) {
+                        $koneksi->query("INSERT INTO bc_ceisa_kemasan (cmp_id, nomor_aju, seri, jumlah_kemasan, kode_kemasan, merek, user_id, upd_time) VALUES ('$escCmp', $escaped, 1, 1, 'PX', 'FRAMAS', 'AUTO_HEAL', NOW())");
+                        $rows[] = [
+                            'cmp_id' => $activeCmp,
+                            'nomor_aju' => $nomor_aju,
+                            'seri' => 1,
+                            'jumlah_kemasan' => 1,
+                            'kode_kemasan' => 'PX',
+                            'merek' => 'FRAMAS'
+                        ];
                     }
 
                     $response['tables'][$key] = $rows;
@@ -2455,6 +2636,26 @@ if ($action === 'load_all') {
     $response['col_source'] = $colSource;
     $response['active_cmp_id'] = $activeCmp;
 
+    // Cek konfigurasi validasi ketat Master Barang (Khusus IT Inventory)
+    $escActCmp = $koneksi->real_escape_string($activeCmp);
+    $qCmpInv = $koneksi->query("SELECT IFNULL(IS_INV, 1) as IS_INV, IFNULL(strict_material_code, 1) as strict_material_code FROM bc_ceisa_company WHERE cmp_id = '$escActCmp' LIMIT 1");
+    $isInvStrict = false;
+    if ($qCmpInv && $rci = $qCmpInv->fetch_assoc()) {
+        $isInvStrict = ((int)$rci['IS_INV'] === 1 && (int)$rci['strict_material_code'] === 1);
+    }
+    $response['strict_material_code'] = $isInvStrict;
+    if ($isInvStrict) {
+        $cmpMatFilter = !empty($escActCmp) ? "AND (cmp_id = '$escActCmp' OR cmp_id = '')" : "";
+        $qMatCodes = $koneksi->query("SELECT UPPER(TRIM(KODE_BARANG)) as kb FROM bc_material WHERE (AKTIF = 1 OR AKTIF IS NULL OR AKTIF = 'Y' OR AKTIF = '1') $cmpMatFilter");
+        $matCodes = [];
+        if ($qMatCodes) {
+            while ($rmc = $qMatCodes->fetch_assoc()) {
+                if (!empty($rmc['kb'])) $matCodes[] = $rmc['kb'];
+            }
+        }
+        $response['material_codes'] = $matCodes;
+    }
+
     // 3. Resolusi Aturan FORMAT DESIMAL: Company -> Global -> Bawaan
     $defaultDecimals = [
         'qty' => 2,
@@ -2660,6 +2861,46 @@ if ($action === 'save_header') {
         exit;
     }
 
+    // Validasi Ketat Kode Barang Khusus Pengguna IT Inventory
+    $targetCmpId = trim($headerData['cmp_id'] ?? ($_SESSION['company_cmp_id'] ?? ''));
+    if (empty($targetCmpId)) {
+        $qCmpAju = $koneksi->query("SELECT cmp_id FROM bc_ceisa_header WHERE nomor_aju = '$escAju' LIMIT 1");
+        if ($qCmpAju && $rCmpAju = $qCmpAju->fetch_assoc()) {
+            $targetCmpId = trim($rCmpAju['cmp_id'] ?? '');
+        }
+    }
+    $escTargetCmp = $koneksi->real_escape_string($targetCmpId);
+    $qCheckStrict = $koneksi->query("SELECT IFNULL(IS_INV, 1) as IS_INV, IFNULL(strict_material_code, 1) as strict_material_code FROM bc_ceisa_company WHERE cmp_id = '$escTargetCmp' LIMIT 1");
+    $isStrictCheck = false;
+    if ($qCheckStrict && $rStrict = $qCheckStrict->fetch_assoc()) {
+        $isStrictCheck = ((int)$rStrict['IS_INV'] === 1 && (int)$rStrict['strict_material_code'] === 1);
+    }
+    if ($isStrictCheck && !empty($tablesData['barang']) && is_array($tablesData['barang'])) {
+        $cmpMatFilter = !empty($escTargetCmp) ? "AND (cmp_id = '$escTargetCmp' OR cmp_id = '')" : "";
+        $validCodesSet = [];
+        $qMat = $koneksi->query("SELECT UPPER(TRIM(KODE_BARANG)) as kb FROM bc_material WHERE (AKTIF = 1 OR AKTIF IS NULL OR AKTIF = 'Y' OR AKTIF = '1') $cmpMatFilter");
+        if ($qMat) {
+            while ($rm = $qMat->fetch_assoc()) {
+                if (!empty($rm['kb'])) $validCodesSet[$rm['kb']] = true;
+            }
+        }
+        $invalidBarang = [];
+        foreach ($tablesData['barang'] as $bIdx => $bRow) {
+            $seri = $bRow['seri_barang'] ?? ($bRow['seri'] ?? ($bIdx + 1));
+            $kb = trim($bRow['kode_barang'] ?? '');
+            if ($kb === '' || $kb === '-' || !isset($validCodesSet[strtoupper($kb)])) {
+                $invalidBarang[] = "Seri #$seri (Kode: " . ($kb === '' ? '(Kosong)' : htmlspecialchars($kb)) . ")";
+            }
+        }
+        if (!empty($invalidBarang)) {
+            echo json_encode([
+                'status' => 'ERROR',
+                'message' => 'Validasi IT Inventory Gagal: Kode Barang tidak boleh diisi "-" dan wajib terdaftar di Master Barang (bc_material). Item belum sesuai: ' . implode(', ', array_slice($invalidBarang, 0, 5)) . (count($invalidBarang) > 5 ? ' dan ' . (count($invalidBarang) - 5) . ' item lainnya' : '') . '. Silakan dobel-klik kolom Kode Barang untuk memilih item master barang.'
+            ]);
+            exit;
+        }
+    }
+
     // Ambil kolom yang valid di bc_ceisa_header
     $cRes = $koneksi->query("DESCRIBE bc_ceisa_header");
     $validCols = [];
@@ -2714,6 +2955,46 @@ if ($action === 'save_all_tabs') {
     if ($chkIt > 0) {
         echo json_encode(['status' => 'ERROR', 'message' => "Dokumen AJU $nomor_aju sudah MASUK IT Inventory! Dokumen terkunci dan tidak dapat diedit atau disimpan."]);
         exit;
+    }
+
+    // Validasi Ketat Kode Barang Khusus Pengguna IT Inventory
+    $targetCmpId = trim($headerData['cmp_id'] ?? ($_SESSION['company_cmp_id'] ?? ''));
+    if (empty($targetCmpId)) {
+        $qCmpAju = $koneksi->query("SELECT cmp_id FROM bc_ceisa_header WHERE nomor_aju = '$escAju' LIMIT 1");
+        if ($qCmpAju && $rCmpAju = $qCmpAju->fetch_assoc()) {
+            $targetCmpId = trim($rCmpAju['cmp_id'] ?? '');
+        }
+    }
+    $escTargetCmp = $koneksi->real_escape_string($targetCmpId);
+    $qCheckStrict = $koneksi->query("SELECT IFNULL(IS_INV, 1) as IS_INV, IFNULL(strict_material_code, 1) as strict_material_code FROM bc_ceisa_company WHERE cmp_id = '$escTargetCmp' LIMIT 1");
+    $isStrictCheck = false;
+    if ($qCheckStrict && $rStrict = $qCheckStrict->fetch_assoc()) {
+        $isStrictCheck = ((int)$rStrict['IS_INV'] === 1 && (int)$rStrict['strict_material_code'] === 1);
+    }
+    if ($isStrictCheck && !empty($tablesData['barang']) && is_array($tablesData['barang'])) {
+        $cmpMatFilter = !empty($escTargetCmp) ? "AND (cmp_id = '$escTargetCmp' OR cmp_id = '')" : "";
+        $validCodesSet = [];
+        $qMat = $koneksi->query("SELECT UPPER(TRIM(KODE_BARANG)) as kb FROM bc_material WHERE (AKTIF = 1 OR AKTIF IS NULL OR AKTIF = 'Y' OR AKTIF = '1') $cmpMatFilter");
+        if ($qMat) {
+            while ($rm = $qMat->fetch_assoc()) {
+                if (!empty($rm['kb'])) $validCodesSet[$rm['kb']] = true;
+            }
+        }
+        $invalidBarang = [];
+        foreach ($tablesData['barang'] as $bIdx => $bRow) {
+            $seri = $bRow['seri_barang'] ?? ($bRow['seri'] ?? ($bIdx + 1));
+            $kb = trim($bRow['kode_barang'] ?? '');
+            if ($kb === '' || $kb === '-' || !isset($validCodesSet[strtoupper($kb)])) {
+                $invalidBarang[] = "Seri #$seri (Kode: " . ($kb === '' ? '(Kosong)' : htmlspecialchars($kb)) . ")";
+            }
+        }
+        if (!empty($invalidBarang)) {
+            echo json_encode([
+                'status' => 'ERROR',
+                'message' => 'Validasi IT Inventory Gagal: Kode Barang tidak boleh diisi "-" dan wajib terdaftar di Master Barang (bc_material). Item belum sesuai: ' . implode(', ', array_slice($invalidBarang, 0, 5)) . (count($invalidBarang) > 5 ? ' dan ' . (count($invalidBarang) - 5) . ' item lainnya' : '') . '. Silakan dobel-klik kolom Kode Barang untuk memilih item master barang.'
+            ]);
+            exit;
+        }
     }
 
     $tableMap = [
@@ -3009,6 +3290,46 @@ if ($action === 'save_table') {
         exit;
     }
 
+    // Validasi Ketat Kode Barang Khusus Pengguna IT Inventory
+    $targetCmpId = trim($headerData['cmp_id'] ?? ($_SESSION['company_cmp_id'] ?? ''));
+    if (empty($targetCmpId)) {
+        $qCmpAju = $koneksi->query("SELECT cmp_id FROM bc_ceisa_header WHERE nomor_aju = '$escAju' LIMIT 1");
+        if ($qCmpAju && $rCmpAju = $qCmpAju->fetch_assoc()) {
+            $targetCmpId = trim($rCmpAju['cmp_id'] ?? '');
+        }
+    }
+    $escTargetCmp = $koneksi->real_escape_string($targetCmpId);
+    $qCheckStrict = $koneksi->query("SELECT IFNULL(IS_INV, 1) as IS_INV, IFNULL(strict_material_code, 1) as strict_material_code FROM bc_ceisa_company WHERE cmp_id = '$escTargetCmp' LIMIT 1");
+    $isStrictCheck = false;
+    if ($qCheckStrict && $rStrict = $qCheckStrict->fetch_assoc()) {
+        $isStrictCheck = ((int)$rStrict['IS_INV'] === 1 && (int)$rStrict['strict_material_code'] === 1);
+    }
+    if ($isStrictCheck && !empty($tablesData['barang']) && is_array($tablesData['barang'])) {
+        $cmpMatFilter = !empty($escTargetCmp) ? "AND (cmp_id = '$escTargetCmp' OR cmp_id = '')" : "";
+        $validCodesSet = [];
+        $qMat = $koneksi->query("SELECT UPPER(TRIM(KODE_BARANG)) as kb FROM bc_material WHERE (AKTIF = 1 OR AKTIF IS NULL OR AKTIF = 'Y' OR AKTIF = '1') $cmpMatFilter");
+        if ($qMat) {
+            while ($rm = $qMat->fetch_assoc()) {
+                if (!empty($rm['kb'])) $validCodesSet[$rm['kb']] = true;
+            }
+        }
+        $invalidBarang = [];
+        foreach ($tablesData['barang'] as $bIdx => $bRow) {
+            $seri = $bRow['seri_barang'] ?? ($bRow['seri'] ?? ($bIdx + 1));
+            $kb = trim($bRow['kode_barang'] ?? '');
+            if ($kb === '' || $kb === '-' || !isset($validCodesSet[strtoupper($kb)])) {
+                $invalidBarang[] = "Seri #$seri (Kode: " . ($kb === '' ? '(Kosong)' : htmlspecialchars($kb)) . ")";
+            }
+        }
+        if (!empty($invalidBarang)) {
+            echo json_encode([
+                'status' => 'ERROR',
+                'message' => 'Validasi IT Inventory Gagal: Kode Barang tidak boleh diisi "-" dan wajib terdaftar di Master Barang (bc_material). Item belum sesuai: ' . implode(', ', array_slice($invalidBarang, 0, 5)) . (count($invalidBarang) > 5 ? ' dan ' . (count($invalidBarang) - 5) . ' item lainnya' : '') . '. Silakan dobel-klik kolom Kode Barang untuk memilih item master barang.'
+            ]);
+            exit;
+        }
+    }
+
     $targetTable = $tableMap[$tableKey];
 
     // Ambil cmp_id dari header
@@ -3188,6 +3509,46 @@ if ($action === 'save_kesiapanbarang') {
     if ($chkIt > 0) {
         echo json_encode(['status' => 'ERROR', 'message' => "Dokumen AJU $nomor_aju sudah MASUK IT Inventory! Dokumen terkunci dan tidak dapat diedit atau disimpan."]);
         exit;
+    }
+
+    // Validasi Ketat Kode Barang Khusus Pengguna IT Inventory
+    $targetCmpId = trim($headerData['cmp_id'] ?? ($_SESSION['company_cmp_id'] ?? ''));
+    if (empty($targetCmpId)) {
+        $qCmpAju = $koneksi->query("SELECT cmp_id FROM bc_ceisa_header WHERE nomor_aju = '$escAju' LIMIT 1");
+        if ($qCmpAju && $rCmpAju = $qCmpAju->fetch_assoc()) {
+            $targetCmpId = trim($rCmpAju['cmp_id'] ?? '');
+        }
+    }
+    $escTargetCmp = $koneksi->real_escape_string($targetCmpId);
+    $qCheckStrict = $koneksi->query("SELECT IFNULL(IS_INV, 1) as IS_INV, IFNULL(strict_material_code, 1) as strict_material_code FROM bc_ceisa_company WHERE cmp_id = '$escTargetCmp' LIMIT 1");
+    $isStrictCheck = false;
+    if ($qCheckStrict && $rStrict = $qCheckStrict->fetch_assoc()) {
+        $isStrictCheck = ((int)$rStrict['IS_INV'] === 1 && (int)$rStrict['strict_material_code'] === 1);
+    }
+    if ($isStrictCheck && !empty($tablesData['barang']) && is_array($tablesData['barang'])) {
+        $cmpMatFilter = !empty($escTargetCmp) ? "AND (cmp_id = '$escTargetCmp' OR cmp_id = '')" : "";
+        $validCodesSet = [];
+        $qMat = $koneksi->query("SELECT UPPER(TRIM(KODE_BARANG)) as kb FROM bc_material WHERE (AKTIF = 1 OR AKTIF IS NULL OR AKTIF = 'Y' OR AKTIF = '1') $cmpMatFilter");
+        if ($qMat) {
+            while ($rm = $qMat->fetch_assoc()) {
+                if (!empty($rm['kb'])) $validCodesSet[$rm['kb']] = true;
+            }
+        }
+        $invalidBarang = [];
+        foreach ($tablesData['barang'] as $bIdx => $bRow) {
+            $seri = $bRow['seri_barang'] ?? ($bRow['seri'] ?? ($bIdx + 1));
+            $kb = trim($bRow['kode_barang'] ?? '');
+            if ($kb === '' || $kb === '-' || !isset($validCodesSet[strtoupper($kb)])) {
+                $invalidBarang[] = "Seri #$seri (Kode: " . ($kb === '' ? '(Kosong)' : htmlspecialchars($kb)) . ")";
+            }
+        }
+        if (!empty($invalidBarang)) {
+            echo json_encode([
+                'status' => 'ERROR',
+                'message' => 'Validasi IT Inventory Gagal: Kode Barang tidak boleh diisi "-" dan wajib terdaftar di Master Barang (bc_material). Item belum sesuai: ' . implode(', ', array_slice($invalidBarang, 0, 5)) . (count($invalidBarang) > 5 ? ' dan ' . (count($invalidBarang) - 5) . ' item lainnya' : '') . '. Silakan dobel-klik kolom Kode Barang untuk memilih item master barang.'
+            ]);
+            exit;
+        }
     }
 
     $cRes = $koneksi->query("DESCRIBE bc_ceisa_kesiapanbarang");
@@ -3579,6 +3940,37 @@ if ($action === 'calc_tarif') {
         'message' => "Kalkulasi tarif berhasil! Diperbarui $updatedBarangTarif baris Barang Tarif & $updatedBahanBakuTarif baris Bahan Baku Tarif.",
         'updated_barang' => $updatedBarangTarif,
         'updated_bahanbaku' => $updatedBahanBakuTarif
+    ]);
+    exit;
+}
+
+// Ambil Daftar Kode Barang Master & Status Strict IT Inventory
+if ($action === 'get_material_codes') {
+    header('Content-Type: application/json; charset=utf-8');
+    $cmpId = trim($_GET['cmp_id'] ?? ($_SESSION['company_cmp_id'] ?? ''));
+    $escCmp = $koneksi->real_escape_string($cmpId);
+    $cmpFilter = !empty($escCmp) ? "AND (cmp_id = '$escCmp' OR cmp_id = '')" : "";
+    $codes = [];
+    $q = $koneksi->query("SELECT UPPER(TRIM(KODE_BARANG)) as kb FROM bc_material WHERE (AKTIF = 1 OR AKTIF IS NULL OR AKTIF = 'Y' OR AKTIF = '1') $cmpFilter");
+    if ($q) {
+        while ($r = $q->fetch_assoc()) {
+            if (!empty($r['kb'])) $codes[] = $r['kb'];
+        }
+    }
+    $isInv = 1;
+    $strict = 1;
+    if (!empty($escCmp)) {
+        $qCmp = $koneksi->query("SELECT IFNULL(IS_INV, 1) as IS_INV, IFNULL(strict_material_code, 1) as strict_material_code FROM bc_ceisa_company WHERE cmp_id = '$escCmp' LIMIT 1");
+        if ($qCmp && $rCmp = $qCmp->fetch_assoc()) {
+            $isInv = (int)$rCmp['IS_INV'];
+            $strict = (int)$rCmp['strict_material_code'];
+        }
+    }
+    echo json_encode([
+        'status' => 'OK',
+        'is_inv' => $isInv,
+        'strict_material_code' => ($isInv === 1 && $strict === 1) ? 1 : 0,
+        'codes' => array_values(array_unique($codes))
     ]);
     exit;
 }
@@ -4131,7 +4523,7 @@ if ($action === 'ai_inject') {
             $nextSeq = $lastSeq + 1;
             $koneksi->query("INSERT INTO bc_ceisa_setaju (cmp_id, bc, a, b, aju) VALUES ('$escCmp', '$escBc2', '$a', '$b', $nextSeq)");
         } else {
-            $rSet = $qSet->fetch_assoc();
+            $rSet = array_change_key_case($qSet->fetch_assoc(), CASE_LOWER);
             $a = str_pad(substr($rSet['a'] ?? '0000', 0, 4), 4, '0', STR_PAD_LEFT);
             $b = str_pad(substr($rSet['b'] ?? '000000', 0, 6), 6, '0', STR_PAD_RIGHT);
             $nextSeq = intval($rSet['aju'] ?? 0) + 1;
@@ -4192,6 +4584,7 @@ if ($action === 'ai_inject') {
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <script src="/assets/sweetalert2.all.min.js"></script>
     <script src="/assets/sweetalert-theme.js"></script>
     <style>
@@ -5333,6 +5726,57 @@ if ($action === 'ai_inject') {
             margin: 0;
         }
 
+        /* ============================================================
+           VALIDASI KETAT KODE BARANG MASTER IT INVENTORY (bc_material)
+           ============================================================ */
+        input.cell-input.invalid-it-material,
+        textarea.cell-wrap.invalid-it-material {
+            border: 1.5px solid #ef4444 !important;
+            background-color: #fff1f0 !important;
+            color: #cf1322 !important;
+            font-weight: 700 !important;
+            box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.25) !important;
+        }
+        [data-theme="dark"] input.cell-input.invalid-it-material,
+        [data-theme="dark"] textarea.cell-wrap.invalid-it-material {
+            border: 1.5px solid #ff4d4f !important;
+            background-color: #2a1215 !important;
+            color: #ff7875 !important;
+            box-shadow: 0 0 0 1px rgba(255, 77, 79, 0.35) !important;
+        }
+        table.datagrid td.td-invalid-material {
+            background-color: rgba(255, 77, 79, 0.08) !important;
+        }
+        .btn-material-lookup {
+            position: absolute;
+            right: 2px;
+            top: 50%;
+            transform: translateY(-50%);
+            background: rgba(24, 144, 255, 0.12);
+            border: 1px solid rgba(24, 144, 255, 0.25);
+            color: var(--primary);
+            font-size: 10px;
+            padding: 1px 4px;
+            border-radius: 3px;
+            cursor: pointer;
+            opacity: 0.75;
+            transition: opacity 0.15s, background 0.15s, transform 0.1s;
+            z-index: 2;
+            line-height: 1;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+        }
+        .btn-material-lookup:hover {
+            opacity: 1;
+            background: var(--primary);
+            color: #fff;
+            transform: translateY(-50%) scale(1.05);
+        }
+        .btn-material-lookup:active {
+            transform: translateY(-50%) scale(0.95);
+        }
+
         /* Toast Notifications */
         #toast {
             position: fixed;
@@ -6300,7 +6744,7 @@ $isEditMode = !empty($selectedAjuParam);
                 <button class="btn btn-secondary btn-sm" onclick="reloadCurrentAju(true)" title="Segarkan Data (Otomatis simpan perubahan terkini)">🔄</button>
             </div>
             <!-- Setup AJU Baru & ERP Integration Buttons -->
-            <button id="btnToggleEntry" class="btn btn-warning btn-sm <?= $isEditMode ? '' : 'active' ?>" onclick="toggleEntryPanel()" style="<?= $isEditMode ? 'display:none;' : '' ?>">
+            <button id="btnToggleEntry" class="btn btn-warning btn-sm <?= $isEditMode ? '' : 'active' ?>" onclick="toggleEntryPanel()" title="Buka/Tutup Panel Setup AJU Baru & Integrasi ERP">
                 <?= $isEditMode ? '✨ Setup AJU Baru' : '✕ Tutup Setup' ?>
             </button>
             <button id="btnTopErp" class="btn btn-erp btn-sm" onclick="openErpModal()" style="<?= $isErpConfigured ? '' : 'display:none;' ?>">
@@ -6494,7 +6938,7 @@ $isEditMode = !empty($selectedAjuParam);
                         </div>
                     </div>
                     <button type="button" class="btn btn-secondary btn-xs" id="btnFetchNdpbm" onclick="fetchLiveNdpbm()" style="margin-top:2px;">
-                        ⚡ Ambil Kurs dari Bea Cukai
+                        <i class="fa-solid fa-arrows-rotate" style="margin-right:4px; color:var(--primary);"></i> Ambil Kurs dari Bea Cukai
                     </button>
                 </div>
             </div>
@@ -6703,7 +7147,12 @@ $isEditMode = !empty($selectedAjuParam);
                             </div>
                             <div class="field-group" data-col="ndpbm">
                                 <label>NDPBM (Kurs)</label>
-                                <input type="text" inputmode="decimal" id="hdr_ndpbm" class="input-number">
+                                <div style="display:flex; gap:4px; align-items:center;">
+                                    <input type="text" inputmode="decimal" id="hdr_ndpbm" class="input-number" style="flex:1;">
+                                    <button type="button" class="btn btn-secondary btn-xs" id="btnHeaderFetchNdpbm" onclick="fetchLiveNdpbmForHeader()" title="Tarik / Refresh Kurs NDPBM Otomatis dari Bea Cukai sesuai Valuta terpilih" style="height:21px; min-width:22px; padding:0 5px; display:inline-flex; align-items:center; justify-content:center; cursor:pointer; flex-shrink:0;">
+                                        <i class="fa-solid fa-arrows-rotate" style="color:var(--primary); font-size:10.5px;"></i>
+                                    </button>
+                                </div>
                             </div>
                         </div>
                         <div class="field-row">
@@ -9258,6 +9707,79 @@ $isEditMode = !empty($selectedAjuParam);
         </div>
     </div>
 
+    <!-- MODAL PILIH SATUAN ITEM MASTER BARANG (bc_material) KHUSUS IT INVENTORY -->
+    <div class="modal-overlay" id="modalSingleMaterialSelector">
+        <div class="modal" style="max-width:960px; width:95vw;">
+            <div class="modal-header" style="background:linear-gradient(135deg, rgba(37, 99, 235, 0.1), transparent);">
+                <div>
+                    <h3 style="color:#2563eb; display:flex; align-items:center; gap:6px;">
+                        <span>📦 Pilih Item Master Barang (<code>bc_material</code>)</span>
+                    </h3>
+                    <div id="singleMaterialTargetInfo" style="font-size:11px; color:var(--text-color); margin-top:2px; font-weight:600;">
+                        Target: Barang Seri #1
+                    </div>
+                </div>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="closeModal('modalSingleMaterialSelector')">✕</button>
+            </div>
+            <div class="modal-body" style="padding:14px;">
+                <div style="background:var(--bg-base); border:1px solid var(--border); border-radius:6px; padding:10px; margin-bottom:12px; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+                    <div style="flex:1; min-width:240px;">
+                        <input type="text" id="searchSingleMaterial" placeholder="Cari Kode Barang / Uraian / HS Code / Model / Part No..." onkeyup="debounceSearchSingleMaterial()" style="width:100%; font-size:11px; padding:6px 10px;">
+                    </div>
+                    <div style="width:160px;">
+                        <select id="filterKlasSingleMaterial" onchange="loadSingleMaterialList()" style="width:100%; font-size:11px; padding:5px 8px;">
+                            <option value="">-- Semua Klas --</option>
+                            <option value="RAW">RAW (Bahan Baku)</option>
+                            <option value="WIP">WIP (Setengah Jadi)</option>
+                            <option value="FG">FG (Barang Jadi)</option>
+                            <option value="SCRAP">SCRAP (Sisa/Scrap)</option>
+                            <option value="MESIN">MESIN (Peralatan)</option>
+                        </select>
+                    </div>
+                    <div style="display:flex; gap:6px; align-items:center;">
+                        <button type="button" class="btn btn-secondary btn-sm" onclick="loadSingleMaterialList()">
+                            🔄 Segarkan
+                        </button>
+                    </div>
+                </div>
+
+                <div style="font-size:11px; color:var(--text-muted); margin-bottom:6px; display:flex; justify-content:space-between; align-items:center;">
+                    <span>💡 <em>Klik tombol <strong>"Pilih"</strong> atau <strong>dobel-klik baris</strong> untuk menerapkan item ke dokumen:</em></span>
+                    <span id="singleMaterialResultCount" style="font-weight:700; color:var(--primary);">Memuat data...</span>
+                </div>
+
+                <div style="max-height:380px; overflow-y:auto; border:1px solid var(--border); border-radius:6px;">
+                    <table class="datagrid" id="tableSingleMaterialList" style="width:100%;">
+                        <thead>
+                            <tr>
+                                <th style="width:65px; text-align:center;">Aksi</th>
+                                <th style="width:140px;">Kode Barang</th>
+                                <th>Uraian Barang</th>
+                                <th style="width:85px; text-align:center;">Klas</th>
+                                <th style="width:100px; text-align:center;">HS Code</th>
+                                <th style="width:65px; text-align:center;">Satuan</th>
+                                <th style="width:90px; text-align:right;">Harga Satuan</th>
+                            </tr>
+                        </thead>
+                        <tbody id="tbodySingleMaterial">
+                            <tr>
+                                <td colspan="7" style="text-align:center; padding:20px; color:var(--text-muted);">
+                                    <span class="spinner" style="width:14px; height:14px; display:inline-block; vertical-align:middle; margin-right:6px;"></span> Memuat Master Barang...
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            <div class="modal-footer" style="display:flex; justify-content:space-between; align-items:center;">
+                <div style="font-size:10.5px; color:var(--text-muted);">
+                    Data diambil dari Master Barang (<code>bc_material</code>) perusahaan aktif.
+                </div>
+                <button type="button" class="btn btn-secondary" onclick="closeModal('modalSingleMaterialSelector')">Tutup</button>
+            </div>
+        </div>
+    </div>
+
     <!-- QUICK PICKER MODAL: MASTER BARANG (bc_material) -->
     <div class="modal-overlay" id="modalMaterialPicker">
         <div class="modal" style="max-width:920px; width:95vw;">
@@ -9680,6 +10202,310 @@ $isEditMode = !empty($selectedAjuParam);
         let currentActiveCmpId = <?= json_encode($filterCmp) ?>;
         const currentCompanyCmpId = <?= json_encode($filterCmp) ?>;
         const currentAuthUserId = <?= json_encode($cleanUserKey) ?>;
+        window.STRICT_MATERIAL_CODE = <?= $isStrictMaterialCode ? 'true' : 'false' ?>;
+        window.VALID_MATERIAL_CODES = new Set(<?= json_encode(array_values(array_unique($initialValidMaterialCodes))) ?>);
+        let activeSingleMaterialRow = null;
+        let activeSingleMaterialTableKey = 'barang';
+        let singleMaterialCache = [];
+        let singleMaterialDebounceTimer = null;
+
+        function validateKodeBarangInput(inp) {
+            if (!inp) return;
+            const isStrict = !!window.STRICT_MATERIAL_CODE;
+            const td = inp.closest('td');
+            if (!isStrict) {
+                inp.classList.remove('invalid-it-material');
+                if (td) td.classList.remove('td-invalid-material');
+                return;
+            }
+            const val = String(inp.value || '').trim();
+            const valUpper = val.toUpperCase();
+            const isValid = (val !== '' && val !== '-' && window.VALID_MATERIAL_CODES && window.VALID_MATERIAL_CODES.has(valUpper));
+
+            if (!isValid) {
+                inp.classList.add('invalid-it-material');
+                if (td) td.classList.add('td-invalid-material');
+                inp.title = 'PERINGATAN IT INVENTORY: Kode barang belum terdaftar di Master Barang (bc_material) atau diisi "-". Dobel-klik untuk memilih master!';
+            } else {
+                inp.classList.remove('invalid-it-material');
+                if (td) td.classList.remove('td-invalid-material');
+                inp.title = 'Terdaftar di Master Barang: ' + val;
+            }
+        }
+
+        function openSingleMaterialSelector(targetTr, tableKey = 'barang') {
+            if (isCurrentDocLocked) {
+                showWarning('Dokumen terkunci karena sudah masuk IT Inventory.', 'Terkunci');
+                return;
+            }
+            activeSingleMaterialRow = targetTr;
+            activeSingleMaterialTableKey = tableKey;
+
+            const seriVal = targetTr?.dataset?.seri || targetTr?.querySelector('input[data-col="seri_barang"], input[data-col="seri"]')?.value || '1';
+            const kodeInp = targetTr?.querySelector('input[data-col="kode_barang"]');
+            const uraianInp = targetTr?.querySelector('textarea[data-col="uraian"], input[data-col="uraian"]');
+            const currKode = kodeInp?.value?.trim() || '';
+            const currUraian = uraianInp?.value?.trim() || '';
+
+            const infoEl = document.getElementById('singleMaterialTargetInfo');
+            if (infoEl) {
+                infoEl.innerHTML = `Target: <strong>${tableKey === 'barang' ? 'Barang' : 'Bahan Baku'} Seri #${seriVal}</strong>${currKode ? ` (Kode Saat Ini: <code>${escapeHtml(currKode)}</code>)` : ''}${currUraian ? ` &bull; <em>${escapeHtml(currUraian.substring(0, 40))}...</em>` : ''}`;
+            }
+
+            const searchInp = document.getElementById('searchSingleMaterial');
+            if (searchInp) {
+                if (currKode && currKode !== '-') {
+                    searchInp.value = currKode;
+                } else if (currUraian) {
+                    searchInp.value = currUraian.split(' ')[0] || '';
+                } else {
+                    searchInp.value = '';
+                }
+            }
+
+            const modal = document.getElementById('modalSingleMaterialSelector');
+            if (modal) modal.style.display = 'flex';
+            loadSingleMaterialList();
+            setTimeout(() => {
+                if (searchInp) {
+                    searchInp.focus();
+                    searchInp.select();
+                }
+            }, 100);
+        }
+
+        function debounceSearchSingleMaterial() {
+            clearTimeout(singleMaterialDebounceTimer);
+            singleMaterialDebounceTimer = setTimeout(loadSingleMaterialList, 300);
+        }
+
+        async function loadSingleMaterialList() {
+            const tbody = document.getElementById('tbodySingleMaterial');
+            const countEl = document.getElementById('singleMaterialResultCount');
+            if (!tbody) return;
+
+            const search = encodeURIComponent(document.getElementById('searchSingleMaterial')?.value || '');
+            const klas = encodeURIComponent(document.getElementById('filterKlasSingleMaterial')?.value || '');
+            const cmp = encodeURIComponent(getCurrentEffectiveCmpId());
+
+            tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; padding:18px; color:var(--text-muted);"><span class="spinner" style="width:14px; height:14px; display:inline-block; vertical-align:middle; margin-right:6px;"></span> Mencari master barang...</td></tr>`;
+            if (countEl) countEl.innerText = 'Mencari...';
+
+            try {
+                const resp = await fetch(`editor.php?action=get_material_picker&search=${search}&klas=${klas}&cmp_id=${cmp}&limit=100`);
+                const res = await resp.json();
+                if (res.status === 'OK') {
+                    singleMaterialCache = res.data || [];
+                    renderSingleMaterialTable(singleMaterialCache);
+                } else {
+                    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; color:#ef4444; padding:15px;">Gagal memuat: ${escapeHtml(res.message || 'Error')}</td></tr>`;
+                    if (countEl) countEl.innerText = '0 item';
+                }
+            } catch (e) {
+                tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; color:#ef4444; padding:15px;">Error: ${escapeHtml(e.message)}</td></tr>`;
+                if (countEl) countEl.innerText = 'Error';
+            }
+        }
+
+        function renderSingleMaterialTable(list) {
+            const tbody = document.getElementById('tbodySingleMaterial');
+            const countEl = document.getElementById('singleMaterialResultCount');
+            if (!tbody) return;
+            tbody.innerHTML = '';
+
+            if (countEl) countEl.innerText = `${list.length} item ditemukan`;
+
+            if (!list || list.length === 0) {
+                tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; padding:20px; color:var(--text-muted);">Tidak ditemukan master barang yang cocok dengan kata kunci pencarian.</td></tr>`;
+                return;
+            }
+
+            list.forEach((m, idx) => {
+                const tr = document.createElement('tr');
+                tr.style.cursor = 'pointer';
+                tr.title = 'Dobel-klik untuk langsung memilih item ini';
+
+                tr.addEventListener('mouseenter', () => tr.style.backgroundColor = 'rgba(37, 99, 235, 0.06)');
+                tr.addEventListener('mouseleave', () => tr.style.backgroundColor = '');
+                tr.addEventListener('dblclick', () => selectSingleMaterialByIndex(idx));
+
+                const tdAksi = document.createElement('td');
+                tdAksi.style.textAlign = 'center';
+                tdAksi.innerHTML = `<button type="button" class="btn btn-primary btn-xs" style="padding:1px 6px; font-size:10px;" onclick="selectSingleMaterialByIndex(${idx})">Pilih</button>`;
+
+                const tdKode = document.createElement('td');
+                tdKode.style.fontWeight = '700';
+                tdKode.style.color = 'var(--primary)';
+                tdKode.innerText = m.kode_barang || '-';
+
+                const tdUraian = document.createElement('td');
+                tdUraian.innerText = m.uraian || '-';
+
+                const tdKlas = document.createElement('td');
+                tdKlas.style.textAlign = 'center';
+                tdKlas.innerHTML = `<span style="font-size:9.5px; padding:1px 5px; border-radius:3px; background:rgba(0,0,0,0.06); font-weight:600;">${escapeHtml(m.klas || '-')}</span>`;
+
+                const tdHs = document.createElement('td');
+                tdHs.style.textAlign = 'center';
+                tdHs.style.fontFamily = 'monospace';
+                tdHs.innerText = m.pos_tarif || '-';
+
+                const tdSat = document.createElement('td');
+                tdSat.style.textAlign = 'center';
+                tdSat.style.fontWeight = '600';
+                tdSat.innerText = m.kode_satuan || '-';
+
+                const tdHarga = document.createElement('td');
+                tdHarga.style.textAlign = 'right';
+                tdHarga.style.fontFamily = 'monospace';
+                tdHarga.innerText = m.unit_price ? formatCeisaNumber(m.unit_price, 2) : '-';
+
+                tr.appendChild(tdAksi);
+                tr.appendChild(tdKode);
+                tr.appendChild(tdUraian);
+                tr.appendChild(tdKlas);
+                tr.appendChild(tdHs);
+                tr.appendChild(tdSat);
+                tr.appendChild(tdHarga);
+
+                tbody.appendChild(tr);
+            });
+        }
+
+        function selectSingleMaterialByIndex(idx) {
+            const mat = singleMaterialCache[idx];
+            if (!mat) return;
+            selectMaterialForActiveRow(mat);
+        }
+
+        function selectMaterialForActiveRow(mat) {
+            if (!activeSingleMaterialRow) {
+                closeModal('modalSingleMaterialSelector');
+                return;
+            }
+            const tr = activeSingleMaterialRow;
+
+            // Pastikan VALID_MATERIAL_CODES memiliki kode ini
+            if (window.VALID_MATERIAL_CODES && mat.kode_barang) {
+                window.VALID_MATERIAL_CODES.add(String(mat.kode_barang).toUpperCase().trim());
+            }
+
+            // 1. Kode Barang
+            const inpKode = tr.querySelector('input[data-col="kode_barang"]');
+            if (inpKode) {
+                inpKode.value = mat.kode_barang || '';
+                autoSizeCellInput(inpKode, 'Kode Barang', false);
+                validateKodeBarangInput(inpKode);
+            }
+            if (tr.dataset) {
+                tr.dataset.kode = mat.kode_barang || '';
+            }
+
+            // 2. Uraian Barang
+            const taUraian = tr.querySelector('textarea[data-col="uraian"], input[data-col="uraian"]');
+            if (taUraian && mat.uraian) {
+                taUraian.value = mat.uraian;
+                if (typeof autoResizeTextarea === 'function') autoResizeTextarea(taUraian);
+                else if (typeof autoSizeCellInput === 'function') autoSizeCellInput(taUraian, 'Uraian Barang', false);
+            }
+
+            // 3. HS Code / Pos Tarif
+            const inpHs = tr.querySelector('input[data-col="pos_tarif"], input[data-col="hs_code"]');
+            if (inpHs && mat.pos_tarif) {
+                inpHs.value = mat.pos_tarif;
+                if (typeof autoSizeCellInput === 'function') autoSizeCellInput(inpHs, 'HS Code', false);
+            }
+
+            // 4. Satuan Barang (Auto-map ke Standar Resmi Bea Cukai CEISA 4.0 / UN/CEFACT)
+            const selSatuan = tr.querySelector('select[data-col="kode_satuan"], select[data-col="satuan"]');
+            const inpSatuan = tr.querySelector('input[data-col="kode_satuan"], input[data-col="satuan"]');
+            let cleanSat = (mat.kode_satuan || '').trim().toUpperCase();
+            const ceisaSatuanMap = {
+                'PR': 'NPR', 'PRS': 'NPR', 'PASANG': 'NPR',
+                'KG': 'KGM', 'KGS': 'KGM', 'KILO': 'KGM',
+                'PCS': 'PCE', 'PC': 'PCE', 'BH': 'PCE', 'BUAH': 'PCE', 'BJ': 'PCE',
+                'M': 'MTR', 'METER': 'MTR',
+                'L': 'LTR', 'LITER': 'LTR',
+                'G': 'GRM', 'GR': 'GRM', 'GRAM': 'GRM',
+                'TON': 'TNE', 'TONS': 'TNE',
+                'ROLL': 'ROL', 'RL': 'ROL',
+                'KOTAK': 'BOX', 'DUS': 'BOX',
+                'LUSIN': 'DZN', 'DZ': 'DZN',
+                'LEMBAR': 'SHT', 'LBR': 'SHT',
+                'YD': 'YRD', 'YARD': 'YRD',
+                'PAKET': 'SET', 'PK': 'PKG', 'PAK': 'PKG'
+            };
+            if (ceisaSatuanMap[cleanSat]) {
+                cleanSat = ceisaSatuanMap[cleanSat];
+            }
+            if (selSatuan && cleanSat) {
+                let optFound = false;
+                for (let i = 0; i < selSatuan.options.length; i++) {
+                    if (selSatuan.options[i].value.toUpperCase() === cleanSat) {
+                        selSatuan.selectedIndex = i;
+                        optFound = true;
+                        break;
+                    }
+                }
+                if (!optFound) {
+                    const opt = document.createElement('option');
+                    opt.value = cleanSat;
+                    opt.text = cleanSat;
+                    opt.selected = true;
+                    selSatuan.appendChild(opt);
+                }
+                selSatuan.dispatchEvent(new Event('change'));
+            } else if (inpSatuan && cleanSat) {
+                inpSatuan.value = cleanSat;
+                if (typeof autoSizeCellInput === 'function') autoSizeCellInput(inpSatuan, 'Satuan', false);
+            }
+
+            // 5. Merk, Tipe, Ukuran jika ada
+            if (mat.merk) {
+                const inpMerk = tr.querySelector('input[data-col="merk"]');
+                if (inpMerk && !inpMerk.value) {
+                    inpMerk.value = mat.merk;
+                    if (typeof autoSizeCellInput === 'function') autoSizeCellInput(inpMerk, 'Merk', false);
+                }
+            }
+            if (mat.tipe || mat.model) {
+                const inpTipe = tr.querySelector('input[data-col="tipe"]');
+                if (inpTipe && !inpTipe.value) {
+                    inpTipe.value = mat.tipe || mat.model;
+                    if (typeof autoSizeCellInput === 'function') autoSizeCellInput(inpTipe, 'Tipe', false);
+                }
+            }
+            if (mat.ukuran) {
+                const inpUkuran = tr.querySelector('input[data-col="ukuran"]');
+                if (inpUkuran && !inpUkuran.value) {
+                    inpUkuran.value = mat.ukuran;
+                    if (typeof autoSizeCellInput === 'function') autoSizeCellInput(inpUkuran, 'Ukuran', false);
+                }
+            }
+
+            // 6. Harga Satuan jika ada dan baris masih 0 atau kosong
+            if (mat.unit_price) {
+                const inpHarga = tr.querySelector('input[data-col="harga_satuan"]');
+                if (inpHarga && (!inpHarga.value || inpHarga.value === '0' || inpHarga.value === '0.00')) {
+                    inpHarga.value = formatCeisaNumber(mat.unit_price, 2);
+                    if (typeof autoSizeCellInput === 'function') autoSizeCellInput(inpHarga, 'Harga Satuan', true);
+                    updateTableTotals(activeSingleMaterialTableKey);
+                }
+            }
+
+            closeModal('modalSingleMaterialSelector');
+            if (typeof showToast === 'function') {
+                showToast(`Master Barang "${mat.kode_barang}" berhasil dipilih!`);
+            }
+
+            // Highlight tr sesaat agar user tahu baris yang baru di-update
+            tr.style.transition = 'background 0.3s';
+            const origBg = tr.style.backgroundColor;
+            tr.style.backgroundColor = 'rgba(16, 185, 129, 0.15)';
+            setTimeout(() => {
+                tr.style.backgroundColor = origBg;
+            }, 600);
+        }
 
         function getCurrentEffectiveCmpId() {
             if (typeof currentActiveCmpId !== 'undefined' && currentActiveCmpId) return currentActiveCmpId;
@@ -9865,12 +10691,74 @@ $isEditMode = !empty($selectedAjuParam);
             }
         }
 
+        async function fetchLiveNdpbmForHeader(manualValuta) {
+            const valutaEl = document.getElementById('hdr_kode_valuta');
+            let valuta = manualValuta || (valutaEl ? valutaEl.value : '');
+            if (!valuta) {
+                valuta = document.getElementById('entryValuta')?.value || 'USD';
+            }
+            valuta = String(valuta).trim().toUpperCase();
+            if (!valuta) valuta = 'USD';
+
+            const btn = document.getElementById('btnHeaderFetchNdpbm');
+            const origHtml = '<i class="fa-solid fa-arrows-rotate" style="color:var(--primary); font-size:10.5px;"></i>';
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = '<i class="fa-solid fa-arrows-rotate fa-spin" style="color:var(--primary); font-size:10.5px;"></i>';
+            }
+
+            try {
+                if (valuta === 'IDR') {
+                    const ndpbmInput = document.getElementById('hdr_ndpbm');
+                    if (ndpbmInput) {
+                        ndpbmInput.value = formatCeisaNumber(1, 4);
+                        ndpbmInput.dispatchEvent(new Event('input', { bubbles: true }));
+                        ndpbmInput.dispatchEvent(new Event('change', { bubbles: true }));
+                    }
+                    const entryNdpbm = document.getElementById('entryNdpbmVal');
+                    if (entryNdpbm) entryNdpbm.value = formatCeisaNumber(1, 2);
+                    showToast('✓ Kurs IDR: Rp 1,00');
+                    return;
+                }
+
+                const cmpId = getCurrentEffectiveCmpId();
+                const res = await fetch(`editor.php?action=get_ndpbm&valuta=${encodeURIComponent(valuta)}&cmp_id=${encodeURIComponent(cmpId)}`);
+                const json = await res.json();
+                if (json.status === 'OK' && json.ndpbm) {
+                    const rate = parseFloat(json.ndpbm);
+                    const ndpbmInput = document.getElementById('hdr_ndpbm');
+                    if (ndpbmInput) {
+                        ndpbmInput.value = formatCeisaNumber(rate, 4);
+                        ndpbmInput.dispatchEvent(new Event('input', { bubbles: true }));
+                        ndpbmInput.dispatchEvent(new Event('change', { bubbles: true }));
+                    }
+                    const entryNdpbm = document.getElementById('entryNdpbmVal');
+                    if (entryNdpbm) entryNdpbm.value = formatCeisaNumber(rate, 2);
+
+                    const badge = document.getElementById('ndpbmSourceBadge');
+                    if (badge) badge.innerText = json.source || 'LIVE';
+
+                    showToast(`✓ Kurs NDPBM ${valuta}: Rp ${rate.toLocaleString('id-ID', { minimumFractionDigits: 2, maximumFractionDigits: 4 })} (${json.source || 'LIVE'})`);
+                } else {
+                    alert('Gagal mengambil kurs NDPBM: ' + (json.message || 'Respons tidak valid'));
+                }
+            } catch(err) {
+                console.warn('Gagal ambil kurs live header:', err);
+                alert('Gagal mengambil kurs NDPBM: ' + err.message);
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = origHtml;
+                }
+            }
+        }
+
         async function fetchLiveNdpbm(valuta) {
             valuta = (valuta || document.getElementById('entryValuta')?.value || 'USD').toUpperCase();
             const cmpId = new URLSearchParams(window.location.search).get('cmp_id') || '';
             const badge = document.getElementById('ndpbmSourceBadge');
             const btn = document.getElementById('btnFetchNdpbm');
-            if (btn) btn.innerHTML = '<span class="spinner"></span> Mengambil Kurs...';
+            if (btn) btn.innerHTML = '<i class="fa-solid fa-arrows-rotate fa-spin" style="margin-right:4px;"></i> Mengambil Kurs...';
             try {
                 const res = await fetch(`editor.php?action=get_ndpbm&valuta=${encodeURIComponent(valuta)}&cmp_id=${encodeURIComponent(cmpId)}`);
                 const json = await res.json();
@@ -9883,7 +10771,7 @@ $isEditMode = !empty($selectedAjuParam);
             } catch(e) {
                 console.warn('Gagal ambil kurs live:', e);
             } finally {
-                if (btn) btn.innerHTML = '⚡ Ambil Kurs dari Bea Cukai';
+                if (btn) btn.innerHTML = '<i class="fa-solid fa-arrows-rotate" style="margin-right:4px; color:var(--primary);"></i> Ambil Kurs dari Bea Cukai';
             }
         }
 
@@ -10409,11 +11297,21 @@ $isEditMode = !empty($selectedAjuParam);
             fd.append('cmp_id', cmpId);
 
             try {
-                const res = await fetch('editor.php?action=save_config_aju', {
+                fd.append('action', 'save_config_aju');
+                const targetUrl = 'editor.php?action=save_config_aju' + (cmpId ? '&cmp_id=' + encodeURIComponent(cmpId) : '');
+                const res = await fetch(targetUrl, {
                     method: 'POST',
                     body: fd
                 });
-                const json = await res.json();
+                const text = await res.text();
+                let json;
+                try {
+                    json = JSON.parse(text);
+                } catch(pe) {
+                    console.error('Server non-JSON response:', text);
+                    alert('Gagal simpan konfigurasi (Respons server tidak valid): ' + (text.substring(0, 150) || 'Respons kosong'));
+                    return;
+                }
                 if (json.status === 'OK') {
                     showToast('✓ Konfigurasi AJU & Nilai Bawaan Header berhasil disimpan!');
                     closeModal('modalConfigAju');
@@ -10429,13 +11327,11 @@ $isEditMode = !empty($selectedAjuParam);
             const kodeBc = (typeof currentData !== 'undefined' && currentData.header && currentData.header.kode_dokumen)
                 ? currentData.header.kode_dokumen
                 : (document.getElementById('hdr_kode_dokumen')?.value || document.getElementById('entryDocBc')?.value || '23');
-            let cmpId = new URLSearchParams(window.location.search).get('cmp_id') || '';
-            if (!cmpId && typeof currentData !== 'undefined' && currentData.header && currentData.header.cmp_id) {
-                cmpId = currentData.header.cmp_id;
-            }
+            const cmpId = getCurrentEffectiveCmpId();
+            const aju = (typeof currentAju !== 'undefined' && currentAju) ? currentAju : (new URLSearchParams(window.location.search).get('nomor_aju') || '');
 
             try {
-                const res = await fetch(`editor.php?action=get_header_defaults&kode_dokumen=${encodeURIComponent(kodeBc)}&cmp_id=${encodeURIComponent(cmpId)}`);
+                const res = await fetch(`editor.php?action=get_header_defaults&kode_dokumen=${encodeURIComponent(kodeBc)}&cmp_id=${encodeURIComponent(cmpId)}&nomor_aju=${encodeURIComponent(aju)}`);
                 const json = await res.json();
                 if (json.status === 'OK' && json.data) {
                     const d = json.data;
@@ -10457,16 +11353,29 @@ $isEditMode = !empty($selectedAjuParam);
                             const el = document.getElementById(item.id);
                             if (el) {
                                 el.value = item.val;
-                                const colKey = item.id.replace('hdr_', '');
-                                if (typeof currentData !== 'undefined' && currentData.header) {
-                                    currentData.header[colKey] = item.val;
-                                }
-                                applied++;
+                                el.dispatchEvent(new Event('input', { bubbles: true }));
+                                el.dispatchEvent(new Event('change', { bubbles: true }));
                             }
+                            const colKey = item.id.replace('hdr_', '');
+                            if (typeof currentData !== 'undefined' && currentData.header) {
+                                currentData.header[colKey] = item.val;
+                            }
+                            applied++;
                         }
                     });
 
-                    if (!silent) {
+                    // Jika ada dokumen aktif, auto-save agar tersimpan permanen
+                    if (aju) {
+                        saveAllTabs(true, true).then(() => {
+                            if (!silent) {
+                                if (typeof showToast === 'function') {
+                                    showToast(`✓ Berhasil menerapkan ${applied} nilai bawaan header & tersimpan ke database!`);
+                                } else {
+                                    alert(`✓ Berhasil menerapkan ${applied} nilai bawaan header & tersimpan ke database!`);
+                                }
+                            }
+                        });
+                    } else if (!silent) {
                         if (typeof showToast === 'function') {
                             showToast(`✓ Berhasil menerapkan ${applied} nilai bawaan header!`);
                         } else {
@@ -12372,10 +13281,31 @@ $isEditMode = !empty($selectedAjuParam);
             const ajuParam = params.get('nomor_aju');
             const sel = document.getElementById('selectAju');
 
+            const elValutaHeader = document.getElementById('hdr_kode_valuta');
+            if (elValutaHeader) {
+                elValutaHeader.addEventListener('change', () => {
+                    const v = (elValutaHeader.value || '').trim().toUpperCase();
+                    if (v === 'IDR') {
+                        const elNdpbm = document.getElementById('hdr_ndpbm');
+                        if (elNdpbm) {
+                            elNdpbm.value = formatCeisaNumber(1, 4);
+                            elNdpbm.dispatchEvent(new Event('input', { bubbles: true }));
+                            elNdpbm.dispatchEvent(new Event('change', { bubbles: true }));
+                        }
+                    } else if (v) {
+                        fetchLiveNdpbmForHeader(v);
+                    }
+                });
+            }
+
             if (ajuParam) {
                 toggleEntryPanel(false);
                 const btnEntry = document.getElementById('btnToggleEntry');
-                if (btnEntry) btnEntry.style.display = 'none';
+                if (btnEntry) {
+                    btnEntry.style.display = '';
+                    btnEntry.classList.remove('active');
+                    btnEntry.innerText = '✨ Setup AJU Baru';
+                }
                 if (sel) {
                     sel.value = ajuParam;
                     if (sel.value !== ajuParam) {
@@ -12452,7 +13382,7 @@ $isEditMode = !empty($selectedAjuParam);
             window.history.replaceState({}, '', url);
             toggleEntryPanel(false);
             const btnEntry = document.getElementById('btnToggleEntry');
-            if (btnEntry) btnEntry.style.display = 'none';
+            if (btnEntry) { btnEntry.style.display = ''; btnEntry.classList.remove('active'); btnEntry.innerText = '✨ Setup AJU Baru'; }
             await loadAjuData(aju);
         }
 
@@ -12570,7 +13500,7 @@ $isEditMode = !empty($selectedAjuParam);
             const isEdit = !!currentAju;
             toggleEntryPanel(!isEdit);
             const btnEntry = document.getElementById('btnToggleEntry');
-            if (btnEntry) btnEntry.style.display = isEdit ? 'none' : '';
+            if (btnEntry) { btnEntry.style.display = ''; btnEntry.classList.toggle('active', !isEdit); btnEntry.innerText = !isEdit ? '✕ Tutup Setup' : '✨ Setup AJU Baru'; }
 
             showWorkspaceLoader(
                 isEdit ? 'Memuat Dokumen Pabean...' : 'Menyiapkan Editor Dokumen...',
@@ -12626,6 +13556,13 @@ $isEditMode = !empty($selectedAjuParam);
 
                     if (json.decimal_settings) {
                         applyDecimalSettingsToConfigs(json.decimal_settings);
+                    }
+
+                    if (typeof json.strict_material_code !== 'undefined') {
+                        window.STRICT_MATERIAL_CODE = !!json.strict_material_code;
+                    }
+                    if (json.material_codes && Array.isArray(json.material_codes)) {
+                        window.VALID_MATERIAL_CODES = new Set(json.material_codes.map(c => String(c).toUpperCase().trim()));
                     }
 
                     setupDatalists();
@@ -13095,17 +14032,31 @@ $isEditMode = !empty($selectedAjuParam);
                     if (e.target && (e.target.closest('.btn-danger') || e.target.closest('button'))) return;
                     openLookupEntitasModal(this);
                 });
-                // Standar CEISA 4.0: Default Jenis Identitas adalah 6 (NPWP 16 DIGIT)
-                if (!data.kode_jenis_identitas || data.kode_jenis_identitas === '5') {
-                    data.kode_jenis_identitas = '6';
-                }
-                if (data.nomor_identitas) {
-                    let cleanDigits = String(data.nomor_identitas).replace(/[^0-9]/g, '');
-                    if (cleanDigits.length === 15) {
-                        data.nomor_identitas = '0' + cleanDigits;
+
+                const entKd = String(data.kode_entitas || '').trim();
+                const entNeg = String(data.kode_negara || '').trim().toUpperCase();
+                const isForeignEnt = (entNeg !== '' && entNeg !== 'ID') || (getActiveDocBc() === '30' && ['6', '8'].includes(entKd));
+
+                if (!isForeignEnt) {
+                    // Standar CEISA 4.0: Default Jenis Identitas entitas lokal adalah 6 (NPWP 16 DIGIT)
+                    if (!data.kode_jenis_identitas || data.kode_jenis_identitas === '5') {
                         data.kode_jenis_identitas = '6';
-                    } else if (cleanDigits.length === 16) {
-                        data.kode_jenis_identitas = '6';
+                    }
+                    if (data.nomor_identitas) {
+                        let cleanDigits = String(data.nomor_identitas).replace(/[^0-9]/g, '');
+                        if (cleanDigits.length === 15) {
+                            data.nomor_identitas = '0' + cleanDigits;
+                            data.kode_jenis_identitas = '6';
+                        } else if (cleanDigits.length === 16) {
+                            data.kode_jenis_identitas = '6';
+                        }
+                    }
+                } else {
+                    // Entitas Luar Negeri (Buyer/Consignee BC 3.0): Jika tanpa NPWP, default ke 4 (Lainnya)
+                    if (!data.nomor_identitas || data.nomor_identitas.trim() === '') {
+                        if (data.kode_jenis_identitas === '6' || !data.kode_jenis_identitas) {
+                            data.kode_jenis_identitas = '4';
+                        }
                     }
                 }
             }
@@ -13390,6 +14341,41 @@ $isEditMode = !empty($selectedAjuParam);
                         inp.addEventListener('change', autoFormatNpwp16);
                     }
 
+                    // Handler Validasi & Lookup Master Barang Khusus IT Inventory
+                    if ((tableKey === 'barang' || tableKey === 'bahanbaku') && col.key === 'kode_barang') {
+                        td.style.position = 'relative';
+                        inp.style.paddingRight = '20px';
+                        inp.placeholder = 'Ketik / Dobel-klik...';
+                        inp.title = 'Dobel-klik untuk memilih dari Master Barang (bc_material)';
+
+                        const btnLookup = document.createElement('button');
+                        btnLookup.type = 'button';
+                        btnLookup.className = 'btn-material-lookup';
+                        btnLookup.innerText = '🔍';
+                        btnLookup.title = 'Pilih dari Master Barang (bc_material)';
+                        btnLookup.onclick = (e) => {
+                            e.stopPropagation();
+                            openSingleMaterialSelector(tr, tableKey);
+                        };
+                        td.appendChild(btnLookup);
+
+                        const doLookup = (e) => {
+                            if (e.target && e.target.closest('button')) return;
+                            openSingleMaterialSelector(tr, tableKey);
+                        };
+                        inp.addEventListener('dblclick', doLookup);
+                        td.addEventListener('dblclick', doLookup);
+
+                        const runValidation = () => {
+                            validateKodeBarangInput(inp);
+                        };
+                        inp.addEventListener('input', runValidation);
+                        inp.addEventListener('blur', runValidation);
+                        inp.addEventListener('change', runValidation);
+
+                        setTimeout(runValidation, 20);
+                    }
+
                     td.appendChild(inp);
                 }
 
@@ -13669,6 +14655,11 @@ $isEditMode = !empty($selectedAjuParam);
             // Saring kolom di Header
             document.querySelectorAll('#panel-header .field-group[data-col]').forEach(fg => {
                 const col = fg.dataset.col;
+                // Selalu tampilkan kolom NDPBM dan Valuta untuk seluruh dokumen pabean
+                if (col === 'ndpbm' || col === 'kode_valuta') {
+                    fg.classList.remove('col-hidden');
+                    return;
+                }
                 const rule = varRules.header[col];
                 if (rule && rule.visible === 0) {
                     fg.classList.add('col-hidden');
@@ -14718,8 +15709,26 @@ $isEditMode = !empty($selectedAjuParam);
                     if (parseFloat(r.jumlah_satuan || 0) <= 0) {
                         errors.push({ section: sec, field: 'Jumlah Satuan', message: 'Jumlah satuan barang harus lebih besar dari 0.' });
                     }
-                    if (!r.kode_satuan || r.kode_satuan.trim() === '' || r.kode_satuan.trim() === '-') {
+                    const cleanSatVal = (r.kode_satuan || '').trim().toUpperCase();
+                    const invalidSatuanMap = {
+                        'PR': 'NPR', 'PRS': 'NPR', 'PASANG': 'NPR',
+                        'KG': 'KGM', 'KGS': 'KGM', 'KILO': 'KGM',
+                        'PCS': 'PCE', 'PC': 'PCE', 'BH': 'PCE', 'BUAH': 'PCE', 'BJ': 'PCE',
+                        'M': 'MTR', 'METER': 'MTR',
+                        'L': 'LTR', 'LITER': 'LTR',
+                        'G': 'GRM', 'GR': 'GRM', 'GRAM': 'GRM',
+                        'TON': 'TNE', 'TONS': 'TNE',
+                        'ROLL': 'ROL', 'RL': 'ROL',
+                        'KOTAK': 'BOX', 'DUS': 'BOX',
+                        'LUSIN': 'DZN', 'DZ': 'DZN',
+                        'LEMBAR': 'SHT', 'LBR': 'SHT',
+                        'YD': 'YRD', 'YARD': 'YRD',
+                        'PAKET': 'SET', 'PK': 'PKG', 'PAK': 'PKG'
+                    };
+                    if (!cleanSatVal || cleanSatVal === '' || cleanSatVal === '-') {
                         errors.push({ section: sec, field: 'Satuan Barang', message: 'Kode satuan barang wajib diisi (misal: KGM, PCE, SET).' });
+                    } else if (invalidSatuanMap[cleanSatVal]) {
+                        errors.push({ section: sec, field: 'Satuan Barang', message: `Kode satuan '${cleanSatVal}' tidak sesuai standar Bea Cukai CEISA 4.0. Gunakan '${invalidSatuanMap[cleanSatVal]}'.` });
                     }
                     if (parseFloat(r.netto || 0) <= 0) {
                         errors.push({ section: sec, field: 'Netto Barang', message: 'Berat bersih (netto) barang harus lebih besar dari 0.' });
@@ -14815,16 +15824,24 @@ $isEditMode = !empty($selectedAjuParam);
                     if (!r.alamat_entitas || r.alamat_entitas.trim() === '') {
                         errors.push({ section: sec, field: 'Alamat Entitas', message: 'Alamat entitas wajib diisi.' });
                     }
-                    if (!r.nomor_identitas || r.nomor_identitas.trim() === '' || r.nomor_identitas.trim() === '-') {
-                        errors.push({ section: sec, field: 'Nomor Identitas (NPWP)', message: 'Nomor NPWP / NIK / Identitas wajib diisi.' });
-                    } else {
-                        const cleanId = String(r.nomor_identitas).replace(/[^0-9]/g, '');
-                        if (cleanId.length > 0 && cleanId.length !== 15 && cleanId.length !== 16 && cleanId.length !== 22) {
-                            errors.push({ section: sec, field: 'Nomor Identitas (NITKU)', message: `Nomor NPWP harus 15 atau 16 digit (atau format NITKU 22 digit). Saat ini: ${cleanId.length} digit.` });
+                    // Cek apakah entitas luar negeri (Foreign Entity)
+                    // Pada BC 3.0 (PEB), Pembeli [6] dan Penerima Barang [8] adalah entitas luar negeri.
+                    // Seluruh entitas dengan negara selain ID (atau kode negara bukan ID) tidak memiliki kewajiban NPWP Indonesia.
+                    const isForeign = (r.kode_negara && r.kode_negara.trim() !== '' && r.kode_negara.trim().toUpperCase() !== 'ID') ||
+                                      (cleanBc === '30' && ['6', '8'].includes(String(r.kode_entitas).trim()));
+
+                    if (!isForeign) {
+                        if (!r.nomor_identitas || r.nomor_identitas.trim() === '' || r.nomor_identitas.trim() === '-') {
+                            errors.push({ section: sec, field: 'Nomor Identitas (NPWP)', message: 'Nomor NPWP / NIK / Identitas wajib diisi.' });
+                        } else {
+                            const cleanId = String(r.nomor_identitas).replace(/[^0-9]/g, '');
+                            if (cleanId.length > 0 && cleanId.length !== 15 && cleanId.length !== 16 && cleanId.length !== 22) {
+                                errors.push({ section: sec, field: 'Nomor Identitas (NITKU)', message: `Nomor NPWP harus 15 atau 16 digit (atau format NITKU 22 digit). Saat ini: ${cleanId.length} digit.` });
+                            }
                         }
-                    }
-                    if (!r.kode_jenis_identitas || r.kode_jenis_identitas.trim() === '') {
-                        errors.push({ section: sec, field: 'Jenis Identitas', message: 'Jenis identitas wajib dipilih (NPWP 15/16 Digit, NIK, dll).' });
+                        if (!r.kode_jenis_identitas || r.kode_jenis_identitas.trim() === '') {
+                            errors.push({ section: sec, field: 'Jenis Identitas', message: 'Jenis identitas wajib dipilih (NPWP 15/16 Digit, NIK, dll).' });
+                        }
                     }
 
                     // Untuk TPB (BC 4.0, 2.3, 2.7, dll): Entitas Pengusaha TPB (kode 3) wajib memiliki Nomor Ijin & Tanggal Ijin SKEP
@@ -14914,8 +15931,8 @@ $isEditMode = !empty($selectedAjuParam);
                 rows.forEach((r, idx) => {
                     const seri = r.seri || (idx + 1);
                     const sec = `Pengangkut #${seri}`;
-                    // Khusus BC 261 & BC 262 (subkontrak lokal), nama_pengangkut di staging seringkali kosong dan di template JSON otomatis fallback ke '-'
-                    if (!['261', '262'].includes(cleanBc)) {
+                    // Khusus BC 261, BC 262, serta BC 30 (jika belum ditentukan detail kapal), nama_pengangkut '-' diijinkan
+                    if (!['261', '262', '30'].includes(cleanBc)) {
                         if (!r.nama_pengangkut || r.nama_pengangkut.trim() === '' || r.nama_pengangkut.trim() === '-') {
                             errors.push({ section: sec, field: 'Nama Pengangkut', message: 'Nama sarana pengangkut / nomor polisi wajib diisi.' });
                         }
@@ -15157,6 +16174,59 @@ $isEditMode = !empty($selectedAjuParam);
             allTableKeys.forEach(tKey => {
                 tablesData[tKey] = collectTableData(tKey);
             });
+
+            // Validasi Ketat Kode Barang IT Inventory (Client-Side Pre-check)
+            if (window.STRICT_MATERIAL_CODE) {
+                const barangRows = tablesData['barang'] || [];
+                const invalidRows = [];
+                let firstInvalidInput = null;
+
+                barangRows.forEach((row, bIdx) => {
+                    const seri = row.seri_barang || row.seri || (bIdx + 1);
+                    const kb = String(row.kode_barang || '').trim();
+                    const kbUpper = kb.toUpperCase();
+                    if (!kb || kb === '-' || !window.VALID_MATERIAL_CODES || !window.VALID_MATERIAL_CODES.has(kbUpper)) {
+                        invalidRows.push(`Seri #${seri} (${kb === '' ? 'Kosong' : kb})`);
+                        if (!firstInvalidInput) {
+                            const tr = document.querySelector(`#table-barang tbody tr:nth-child(${bIdx + 1})`);
+                            if (tr) {
+                                firstInvalidInput = tr.querySelector('input[data-col="kode_barang"]');
+                            }
+                        }
+                    }
+                });
+
+                if (invalidRows.length > 0) {
+                    if (activeTab !== 'barang') {
+                        switchTab('barang');
+                    }
+                    if (firstInvalidInput) {
+                        firstInvalidInput.focus();
+                        firstInvalidInput.select();
+                    }
+                    if (!silent) {
+                        Swal.fire({
+                            icon: 'error',
+                            title: 'Validasi Kode Barang Gagal!',
+                            html: `<div style="text-align:left; font-size:12px;">
+                                <p style="margin-bottom:8px; color:var(--text-main);">
+                                    Perusahaan ini mengaktifkan <strong>Validasi Ketat Kode Barang Master IT Inventory</strong>.
+                                    Kode barang <strong>tidak boleh diisi "-"</strong> dan <strong>wajib terdaftar di Master Barang (bc_material)</strong>.
+                                </p>
+                                <div style="background:rgba(239,68,68,0.1); border:1px solid #ef4444; border-radius:4px; padding:8px 10px; color:#b91c1c; font-weight:600; margin-bottom:10px;">
+                                    Item yang belum valid (${invalidRows.length} item):<br>
+                                    ${invalidRows.slice(0, 6).join(', ')}${invalidRows.length > 6 ? ` dan ${invalidRows.length - 6} item lainnya...` : ''}
+                                </div>
+                                <p style="font-size:11px; color:var(--text-muted); margin:0;">
+                                    💡 <em>Tips: Dobel-klik pada kolom "Kode Barang" untuk memilih item dari Master Barang yang sesuai.</em>
+                                </p>
+                            </div>`,
+                            confirmButtonText: 'Perbaiki Sekarang'
+                        });
+                    }
+                    return false;
+                }
+            }
 
             // 2. Kesiapan barang jika ada (HANYA untuk dokumen BC 3.0 jika ada data riil)
             let kesiapanData = null;

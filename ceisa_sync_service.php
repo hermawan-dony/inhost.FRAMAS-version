@@ -379,6 +379,11 @@ $insertedCount  = 0;
 $updatedHdrCount = 0;
 $newHdrCount    = 0;
 
+require_once __DIR__ . '/plant_validator_helper.php';
+$ab2SyncMap = function_exists('getBc1ab2PlantsMap')
+    ? getBc1ab2PlantsMap($koneksi, array_column($rowsData, 'nomorAju'))
+    : [];
+
 $koneksi->begin_transaction();
 
 try {
@@ -463,8 +468,13 @@ try {
             $asalDataVal   = (string)($row['asalData'] ?? '');
             $statusPkbVal  = (string)($row['statusPkb'] ?? '');
 
-            // Resolusi plant / cmp_id yang presisi (termasuk multi-plant Framas 1 Entitas di CEISA 4.0)
-            if (strpos($nomorAju, 'FRM01') !== false || strpos($nomorAju, 'FRM1') !== false) {
+            // Resolusi plant / cmp_id dengan acuan utama bc_1ab2 -> pola nomor AJU -> fallback cmp_id aktif
+            $ab2List = $ab2SyncMap[$nomorAju] ?? [];
+            if (count($ab2List) === 1) {
+                $targetCmpId = $ab2List[0];
+            } elseif (!empty($ab2List) && !empty($cmpId) && in_array($cmpId, $ab2List, true)) {
+                $targetCmpId = $cmpId;
+            } elseif (strpos($nomorAju, 'FRM01') !== false || strpos($nomorAju, 'FRM1') !== false) {
                 $targetCmpId = 'FRM-1';
             } elseif (strpos($nomorAju, 'FRM02') !== false || strpos($nomorAju, 'FRM2') !== false) {
                 $targetCmpId = 'FRM-2';
@@ -472,6 +482,8 @@ try {
                 $targetCmpId = 'FRM-3';
             } elseif (strpos($nomorAju, 'PDPLB') !== false || strpos($nomorAju, 'PLB') !== false || in_array($kdDokVal, ['16','28','33','331'])) {
                 $targetCmpId = 'PDPLB';
+            } elseif (!empty($ab2List)) {
+                $targetCmpId = $ab2List[0];
             } elseif (!empty($cmpId) && $cmpId !== 'ALL' && $cmpId !== '*') {
                 $targetCmpId = $cmpId;
             } else {
@@ -495,7 +507,7 @@ try {
             if (stripos($nmResponVal, 'SPPB') !== false && $stmtUpsertSppb) {
                 $stmtUpsertSppb->bind_param(
                     "ssssssssssssssssssssssss",
-                    $cmpId, $nomorAju, $noDaftarVal, $tanggalDaftar, $kdDokVal, $nmDokVal,
+                    $targetCmpId, $nomorAju, $noDaftarVal, $tanggalDaftar, $kdDokVal, $nmDokVal,
                     $kdKantorVal, $nmKantorVal, $nmEntitasVal, $kdProsesVal, $kdEntitasVal,
                     $nmProsesVal, $idPrshVal, $nmPrshVal, $idPpjkVal, $nipPfpdVal, $nipPfpbVal,
                     $nipApVal, $kdJalurVal, $idResponVal, $nmResponVal, $noResponVal, $tanggalRespon, $pdfVal

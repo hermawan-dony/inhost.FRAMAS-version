@@ -174,7 +174,7 @@ if ($action === 'post_it_inv') {
             brg.kode_barang,
             brg.pos_tarif,
             brg.uraian,
-            COALESCE(mat.KLAS, 'Bahan Baku') AS KLAS,
+            COALESCE(NULLIF(NULLIF(TRIM(mat.KLAS), ''), '-'), 'Raw Materials') AS KLAS,
             COALESCE(brg.kode_satuan, 'PCE') AS UNIT,
             COALESCE(brg.jumlah_satuan, 0) AS QTY,
             COALESCE(a.kode_valuta, 'IDR') AS KURS,
@@ -201,7 +201,12 @@ if ($action === 'post_it_inv') {
             '$sessionUser' AS CRT_USER
         FROM bc_ceisa_get_data a
         JOIN bc_ceisa_get_barang brg ON a.nomor_aju = brg.nomor_aju
-        LEFT JOIN bc_ceisa_get_entitas ent ON a.nomor_aju = ent.nomor_aju AND ent.kode_entitas IN ('3', '7', '8', 'PENGIRIM', 'PEMASOK')
+        LEFT JOIN bc_ceisa_get_entitas ent ON a.nomor_aju = ent.nomor_aju AND ent.kode_entitas = (
+            SELECT e2.kode_entitas FROM bc_ceisa_get_entitas e2
+            WHERE e2.nomor_aju = a.nomor_aju AND e2.kode_entitas IN ('9', '5', 'PENGIRIM', 'PEMASOK', '3', '7')
+            ORDER BY FIELD(e2.kode_entitas, '9', '5', 'PENGIRIM', 'PEMASOK', '3', '7')
+            LIMIT 1
+        )
         LEFT JOIN bc_ceisa_get_dokumen doc ON a.nomor_aju = doc.nomor_aju AND doc.kode_dokumen IN ('380', 'INVOICE')
         LEFT JOIN bc_ceisa_get_kemasan kem ON a.nomor_aju = kem.nomor_aju
         LEFT JOIN bc_material mat ON brg.kode_barang = mat.KODE_BARANG

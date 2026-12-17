@@ -6,8 +6,6 @@
  * Menghasilkan 21 sheet lengkap, styling header bold, dan format sel yang kompatibel 100% dengan CEISA 4.0.
  */
 
-require_once __DIR__ . '/zip_archive_polyfill.php';
-
 class CeisaXlsxExporter {
     private $koneksi;
     private $pdo;
@@ -61,6 +59,9 @@ class CeisaXlsxExporter {
         'flag4_tahun', 'flag_tis', 'flag_pelekatan', 'flag_bmt_sementara'
     ];
 
+    // Kolom internal database yang DILARANG KERAS diekspor ke file Excel resmi CEISA 4.0
+    private static $excludedCols = ['cmp_id', 'user_id', 'upd_time'];
+
     private $structure = [];
 
     public function __construct($koneksiOrPdo = null) {
@@ -81,8 +82,72 @@ class CeisaXlsxExporter {
         // Muat struktur resmi 21 sheet CEISA 4.0
         $structFile = __DIR__ . '/xls_structure_ceisa40.json';
         if (file_exists($structFile)) {
-            $this->structure = json_decode(file_get_contents($structFile), true);
+            $rawStruct = json_decode(file_get_contents($structFile), true);
+            if (is_array($rawStruct)) {
+                $this->structure = [];
+                foreach ($rawStruct as $sName => $sCols) {
+                    if (!is_array($sCols)) continue;
+                    $cleanList = [];
+                    foreach ($sCols as $c) {
+                        $cKey = strtolower(preg_replace('/[^a-zA-Z0-9_]/', '_', trim($c)));
+                        $cKey = trim($cKey, '_');
+                        if (in_array($cKey, self::$excludedCols, true)) {
+                            continue;
+                        }
+                        $cleanList[] = strtoupper(preg_replace('/[\s_]+/', ' ', trim($c)));
+                    }
+                    $this->structure[$sName] = $cleanList;
+                }
+            }
         }
+    }
+
+    /**
+     * Fallback membaca struktur kolom dari database jika xls_structure_ceisa40.json tidak tersedia / sheet tidak lengkap
+     */
+    public function getTableColumnsFallback($sheetName, $tableName) {
+        $cols = [];
+        $rawCols = [];
+
+        if ($this->pdo) {
+            try {
+                $stmt = $this->pdo->query("DESCRIBE `{$tableName}`");
+                if ($stmt) {
+                    while ($r = $stmt->fetch(PDO::FETCH_ASSOC)) {
+                        $rawCols[] = $r['Field'];
+                    }
+                }
+            } catch (\Throwable $e) {}
+        } elseif ($this->koneksi) {
+            try {
+                $res = @mysqli_query($this->koneksi, "DESCRIBE `{$tableName}`");
+                if ($res) {
+                    while ($r = @mysqli_fetch_assoc($res)) {
+                        $rawCols[] = $r['Field'];
+                    }
+                }
+            } catch (\Throwable $e) {}
+        }
+
+        foreach ($rawCols as $col) {
+            $cKey = strtolower(trim($col));
+            if (in_array($cKey, self::$excludedCols, true)) {
+                continue;
+            }
+            if ($cKey === 'id' && in_array($sheetName, ['RESPON', 'HEADER', 'ENTITAS', 'DOKUMEN', 'BARANG'])) {
+                continue;
+            }
+            $cols[] = strtoupper(str_replace('_', ' ', $col));
+        }
+
+        // Pastikan NOMOR AJU selalu berada di urutan paling awal (Kolom A)
+        $idxAju = array_search('NOMOR AJU', $cols, true);
+        if ($idxAju !== false && $idxAju > 0) {
+            array_splice($cols, $idxAju, 1);
+            array_unshift($cols, 'NOMOR AJU');
+        }
+
+        return $cols;
     }
 
     /**
@@ -289,22 +354,23 @@ class CeisaXlsxExporter {
         // 7. Worksheets 1..21
         $sheetIdx = 1;
         foreach (self::$sheetTableMap as $sheetName => $tableName) {
-            $rows = $ajuData[$sheetName] ?? [];
-            $cols = $this->structure[$sheetName] ?? [];
-            if (empty($cols)) {
-                if (!empty($rows[0])) {
-                    $cols = array_keys($rows[0]);
-                } elseif ($this->koneksi) {
-                    $qDesc = @$this->koneksi->query("DESCRIBE `$tableName`");
-                    if ($qDesc) {
-                        while ($rd = $qDesc->fetch_assoc()) {
-                            if (!in_array($rd['Field'], ['cmp_id', 'user_id', 'upd_time'])) {
-                                $cols[] = $rd['Field'];
-                            }
-                        }
-                    }
-                }
+            $rawCols = $this->structure[$sheetName] ?? [];
+            if (empty($rawCols)) {
+                $rawCols = $this->getTableColumnsFallback($sheetName, $tableName);
             }
+
+            // Filter ketat: hilangkan cmp_id, user_id, upd_time & pastikan UPPERCASE dengan spasi
+            $cols = [];
+            foreach ($rawCols as $cName) {
+                $cKey = strtolower(preg_replace('/[^a-zA-Z0-9_]/', '_', trim($cName)));
+                $cKey = trim($cKey, '_');
+                if (in_array($cKey, self::$excludedCols, true)) {
+                    continue;
+                }
+                $cols[] = strtoupper(preg_replace('/[\s_]+/', ' ', trim($cName)));
+            }
+
+            $rows = $ajuData[$sheetName] ?? [];
             $colCount = count($cols);
             $maxRow = max(1, count($rows) + 1);
             $lastColLetter = self::getColLetter($colCount);

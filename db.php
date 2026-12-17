@@ -7,7 +7,10 @@
 session_start();
 require_once __DIR__ . '/koneksi.php';
 
-// Validasi Akses: Khusus User 'dp' Non-Demo
+// Nonaktifkan fatal uncaught exception mysqli agar error SQL ditangani secara elegan di UI
+mysqli_report(MYSQLI_REPORT_OFF);
+
+// Validasi Akses: Mutlak Khusus User 'dp' Non-Demo
 $sessionUid = strtolower(trim($_SESSION['user_id'] ?? ''));
 $sessionCmp = strtolower(trim($_SESSION['company_cmp_id'] ?? ($_SESSION['cmp_id'] ?? '')));
 $isAuthorizedDp = ($sessionUid === 'dp' && $sessionCmp !== 'demo');
@@ -56,13 +59,16 @@ $action = trim($_GET['action'] ?? '');
 // 1. ACTION: EXPORT CSV
 // -------------------------------------------------------------
 if ($action === 'export') {
-    header('Content-Type: text/csv; charset=utf-8');
-    header('Content-Disposition: attachment; filename="' . $selectedTable . '_' . date('Ymd_His') . '.csv"');
-    $out = fopen('php://output', 'w');
-    fprintf($out, chr(0xEF).chr(0xBB).chr(0xBF)); // UTF-8 BOM
+    try {
+        $dataRes = @mysqli_query($koneksi, "SELECT * FROM `{$selectedTable}` LIMIT 5000");
+        if (!$dataRes) {
+            throw new Exception(mysqli_error($koneksi) ?: 'Gagal membaca tabel untuk export.');
+        }
+        header('Content-Type: text/csv; charset=utf-8');
+        header('Content-Disposition: attachment; filename="' . $selectedTable . '_' . date('Ymd_His') . '.csv"');
+        $out = fopen('php://output', 'w');
+        fprintf($out, chr(0xEF).chr(0xBB).chr(0xBF)); // UTF-8 BOM
 
-    $dataRes = mysqli_query($koneksi, "SELECT * FROM `{$selectedTable}` LIMIT 5000");
-    if ($dataRes) {
         $first = true;
         while ($row = mysqli_fetch_assoc($dataRes)) {
             if ($first) {
@@ -71,13 +77,17 @@ if ($action === 'export') {
             }
             fputcsv($out, array_values($row));
         }
+        fclose($out);
+    } catch (\Throwable $e) {
+        http_response_code(400);
+        header('Content-Type: text/plain; charset=utf-8');
+        echo "Export Error: " . $e->getMessage();
     }
-    fclose($out);
     exit;
 }
 
 // -------------------------------------------------------------
-// 2. QUERY / DATA FETCHING
+// 2. QUERY / DATA FETCHING (Anti-Fatal Exception)
 // -------------------------------------------------------------
 $sqlQuery = trim($_POST['sql'] ?? '');
 $queryError = '';
@@ -95,63 +105,89 @@ $searchTerm = trim($_GET['q'] ?? '');
 $startTime = microtime(true);
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($sqlQuery)) {
-    // Custom SQL Execution
-    $res = @mysqli_query($koneksi, $sqlQuery);
-    $executionTime = round((microtime(true) - $startTime) * 1000, 2);
+    // Custom SQL Execution dengan try/catch agar typo kolom/syntax tidak bikin Fatal Error
+    try {
+        $res = @mysqli_query($koneksi, $sqlQuery);
+        $executionTime = round((microtime(true) - $startTime) * 1000, 2);
 
-    if ($res === false) {
-        $queryError = mysqli_error($koneksi);
-    } elseif ($res === true) {
-        $affectedRows = mysqli_affected_rows($koneksi);
-    } else {
-        $finfo = mysqli_fetch_fields($res);
-        foreach ($finfo as $fi) {
-            $queryCols[] = $fi->name;
+        if ($res === false) {
+            $queryError = mysqli_error($koneksi) ?: 'Query SQL gagal dieksekusi.';
+        } elseif ($res === true) {
+            $affectedRows = max(0, mysqli_affected_rows($koneksi));
+        } else {
+            $finfo = mysqli_fetch_fields($res);
+            if (is_array($finfo)) {
+                foreach ($finfo as $fi) {
+                    $queryCols[] = $fi->name;
+                }
+            }
+            while ($row = mysqli_fetch_assoc($res)) {
+                $queryResult[] = $row;
+            }
+            mysqli_free_result($res);
         }
-        while ($row = mysqli_fetch_assoc($res)) {
-            $queryResult[] = $row;
-        }
-        mysqli_free_result($res);
+    } catch (\Throwable $e) {
+        $executionTime = round((microtime(true) - $startTime) * 1000, 2);
+        $queryError = $e->getMessage();
     }
 } else {
     // Default Table Browse
-    $descRes = mysqli_query($koneksi, "DESCRIBE `{$selectedTable}`");
-    if ($descRes) {
-        while ($col = mysqli_fetch_assoc($descRes)) {
-            $queryCols[] = $col['Field'];
+    try {
+        $descRes = @mysqli_query($koneksi, "DESCRIBE `{$selectedTable}`");
+        if ($descRes) {
+            while ($col = mysqli_fetch_assoc($descRes)) {
+                $queryCols[] = $col['Field'];
+            }
         }
-    }
 
-    $whereSql = "";
-    if (!empty($searchTerm)) {
-        $likeClauses = [];
-        $escapedSearch = mysqli_real_escape_string($koneksi, $searchTerm);
-        foreach ($queryCols as $col) {
-            $likeClauses[] = "`$col` LIKE '%$escapedSearch%'";
+        $whereSql = "";
+        if (!empty($searchTerm)) {
+            $likeClauses = [];
+            $escapedSearch = mysqli_real_escape_string($koneksi, $searchTerm);
+            foreach ($queryCols as $col) {
+                $likeClauses[] = "CAST(`$col` AS CHAR) LIKE '%$escapedSearch%'";
+            }
+            if (!empty($likeClauses)) {
+                $whereSql = "WHERE " . implode(' OR ', $likeClauses);
+            }
         }
-        if (!empty($likeClauses)) {
-            $whereSql = "WHERE " . implode(' OR ', $likeClauses);
+
+        // Count Rows
+        $countSql = "SELECT COUNT(1) AS cnt FROM `{$selectedTable}` $whereSql";
+        $cRes = @mysqli_query($koneksi, $countSql);
+        $totalTableRows = ($cRes && $cr = mysqli_fetch_assoc($cRes)) ? intval($cr['cnt']) : 0;
+
+        // Fetch Rows
+        $dataSql = "SELECT * FROM `{$selectedTable}` $whereSql LIMIT {$limit} OFFSET {$offset}";
+        $dRes = @mysqli_query($koneksi, $dataSql);
+        $executionTime = round((microtime(true) - $startTime) * 1000, 2);
+
+        if ($dRes) {
+            while ($row = mysqli_fetch_assoc($dRes)) {
+                $queryResult[] = $row;
+            }
+        } else {
+            $queryError = mysqli_error($koneksi) ?: 'Gagal memuat data tabel.';
         }
-    }
-
-    // Count Rows
-    $countSql = "SELECT COUNT(1) AS cnt FROM `{$selectedTable}` $whereSql";
-    $cRes = mysqli_query($koneksi, $countSql);
-    $totalTableRows = ($cRes && $cr = mysqli_fetch_assoc($cRes)) ? intval($cr['cnt']) : 0;
-
-    // Fetch Rows
-    $dataSql = "SELECT * FROM `{$selectedTable}` $whereSql LIMIT {$limit} OFFSET {$offset}";
-    $dRes = mysqli_query($koneksi, $dataSql);
-    $executionTime = round((microtime(true) - $startTime) * 1000, 2);
-
-    if ($dRes) {
-        while ($row = mysqli_fetch_assoc($dRes)) {
-            $queryResult[] = $row;
-        }
-    } else {
-        $queryError = mysqli_error($koneksi);
+    } catch (\Throwable $e) {
+        $executionTime = round((microtime(true) - $startTime) * 1000, 2);
+        $queryError = $e->getMessage();
     }
 }
+
+// Info Koneksi Aktif (Hanya tampil pada user 'dp')
+$connHostInfo = '127.0.0.1';
+$connPortInfo = '3307';
+if (!empty($isVpsBekasi)) {
+    $connHostInfo = 'localhost';
+    $connPortInfo = '3306';
+} elseif (!empty($isCpanel)) {
+    $connHostInfo = '202.10.35.199';
+    $connPortInfo = '3306';
+}
+$connDbInfo   = $currentDbName;
+$connUserInfo = (string)($user ?? '');
+$connPassInfo = (string)($password ?? '');
 
 $totalPages = max(1, ceil(($totalTableRows ?? count($queryResult)) / $limit));
 ?>
@@ -524,11 +560,12 @@ $totalPages = max(1, ceil(($totalTableRows ?? count($queryResult)) / $limit));
     <header class="db-header">
         <div class="db-header-left">
             <span style="font-size:16px;">🗄️</span>
-            <div class="db-title">Database Browser &middot; <code>ceisa0400db</code></div>
+            <div class="db-title">Database Browser &middot; <code><?= htmlspecialchars($currentDbName) ?></code></div>
             <span class="chip-info"><?= count($allTables) ?> Tabel Terdaftar</span>
             <span class="chip-info"><?= number_format($totalDatabaseRows) ?> Total Baris</span>
         </div>
         <div class="db-header-actions">
+            <button type="button" class="btn-act" onclick="toggleConnBox()" title="Info Kredensial Koneksi DB (Khusus User dp)">🔑 Info Koneksi DB</button>
             <button type="button" class="btn-act" onclick="toggleSqlBox()">💻 SQL Query Runner</button>
             <a href="db.php?tbl=<?= urlencode($selectedTable) ?>&action=export" class="btn-act" title="Export tabel ini ke format CSV">📥 Export CSV</a>
             <a href="db.php?tbl=<?= urlencode($selectedTable) ?>" class="btn-act" title="Muat ulang data tabel">🔄 Refresh</a>
@@ -584,8 +621,21 @@ $totalPages = max(1, ceil(($totalTableRows ?? count($queryResult)) / $limit));
                 </div>
             </div>
 
-            <!-- SQL Query Box (Collapsible) -->
-            <div class="sql-box" id="sqlBox">
+            <!-- Info Koneksi Eksternal (Khusus User 'dp') -->
+            <div id="connBox" style="display:none; background:rgba(24,144,255,0.06); border:1px solid rgba(24,144,255,0.3); border-radius:3px; padding:6px 10px; font-size:10px; gap:10px; flex-wrap:wrap; align-items:center; justify-content:space-between;">
+                <div style="display:flex; gap:12px; flex-wrap:wrap; align-items:center;">
+                    <strong style="color:var(--primary);">🔐 Kredensial MySQL (Khusus User <code>dp</code>):</strong>
+                    <span>Host: <code style="font-weight:700;"><?= htmlspecialchars($connHostInfo) ?></code></span>
+                    <span>Port: <code style="font-weight:700;"><?= htmlspecialchars($connPortInfo) ?></code></span>
+                    <span>DB: <code style="font-weight:700;"><?= htmlspecialchars($connDbInfo) ?></code></span>
+                    <span>User: <code style="font-weight:700;"><?= htmlspecialchars($connUserInfo) ?></code></span>
+                    <span>Pass: <code style="font-weight:700;"><?= htmlspecialchars($connPassInfo) ?></code></span>
+                </div>
+                <button type="button" class="btn-act" onclick="copyConnInfo()">📋 Salin Info</button>
+            </div>
+
+            <!-- SQL Query Box (Collapsible, otomatis terbuka bila baru menjalankan query) -->
+            <div class="sql-box" id="sqlBox" style="display:<?= !empty($sqlQuery) ? 'block' : 'none' ?>;">
                 <form method="POST" action="db.php?tbl=<?= urlencode($selectedTable) ?>">
                     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
                         <span style="font-size:10px; font-weight:600; color:var(--text-muted);">SQL Query Console (SELECT / SHOW / DESCRIBE):</span>
@@ -689,6 +739,16 @@ $totalPages = max(1, ceil(($totalTableRows ?? count($queryResult)) / $limit));
                 const name = item.getAttribute('data-name');
                 item.style.display = name.includes(q) ? 'flex' : 'none';
             });
+        }
+
+        function toggleConnBox() {
+            const c = document.getElementById('connBox');
+            if (!c) return;
+            c.style.display = (c.style.display === 'none' || c.style.display === '') ? 'flex' : 'none';
+        }
+        function copyConnInfo() {
+            const txt = <?= json_encode("Host: $connHostInfo\nPort: $connPortInfo\nDB: $connDbInfo\nUser: $connUserInfo\nPassword: $connPassInfo") ?>;
+            navigator.clipboard?.writeText(txt).then(() => alert('Info koneksi disalin ke clipboard!')).catch(() => alert(txt));
         }
 
         function toggleSqlBox() {

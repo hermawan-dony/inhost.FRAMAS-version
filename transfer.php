@@ -6,6 +6,7 @@
  */
 require_once __DIR__ . '/koneksi.php';
 require_once __DIR__ . '/CeisaJsonBuilder.php';
+require_once __DIR__ . '/plant_validator_helper.php';
 
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
@@ -107,11 +108,7 @@ if ($action === 'rekap_dokumen') {
 
     $whereKiri = [];
     if (!empty($filter_cmp)) {
-        if (in_array($filter_cmp, ['FRM-1', 'FRM-2', 'FRM-3', 'PDPLB'])) {
-            $whereKiri[] = "a.cmp_id IN ('FRM-1', 'FRM-2', 'FRM-3', 'PDPLB')";
-        } else {
-            $whereKiri[] = "a.cmp_id = '" . $koneksi->real_escape_string($filter_cmp) . "'";
-        }
+        $whereKiri[] = "a.cmp_id = '" . $koneksi->real_escape_string($filter_cmp) . "'";
     }
     $whereKiri[] = "(a.user_id != 'CEISA_PORTAL' OR a.user_id IS NULL OR a.user_id = '')";
 
@@ -215,11 +212,7 @@ if ($action === 'list') {
     $whereOuter = [];
 
     if (!empty($filter_cmp)) {
-        if (in_array($filter_cmp, ['FRM-1', 'FRM-2', 'FRM-3', 'PDPLB'])) {
-            $whereKiri[] = "a.cmp_id IN ('FRM-1', 'FRM-2', 'FRM-3', 'PDPLB')";
-        } else {
-            $whereKiri[] = "a.cmp_id = '" . $koneksi->real_escape_string($filter_cmp) . "'";
-        }
+        $whereKiri[] = "a.cmp_id = '" . $koneksi->real_escape_string($filter_cmp) . "'";
     }
     if (!empty($filter_bc)) {
         if ($filter_bc === '27IN') {
@@ -277,13 +270,8 @@ if ($action === 'list') {
     $whereOuterSql = !empty($whereOuter) ? 'WHERE ' . implode(' AND ', $whereOuter) : '';
 
     $cmpEsc = !empty($filter_cmp) ? $koneksi->real_escape_string($filter_cmp) : '';
-    if (in_array($filter_cmp, ['FRM-1', 'FRM-2', 'FRM-3', 'PDPLB'])) {
-        $cmpWhereSub = "WHERE cmp_id IN ('FRM-1', 'FRM-2', 'FRM-3', 'PDPLB')";
-        $cmpAndSub = "AND cmp_id IN ('FRM-1', 'FRM-2', 'FRM-3', 'PDPLB')";
-    } else {
-        $cmpWhereSub = !empty($cmpEsc) ? "WHERE cmp_id = '$cmpEsc'" : "";
-        $cmpAndSub = !empty($cmpEsc) ? "AND cmp_id = '$cmpEsc'" : "";
-    }
+    $cmpWhereSub = !empty($cmpEsc) ? "WHERE cmp_id = '$cmpEsc'" : "";
+    $cmpAndSub = !empty($cmpEsc) ? "AND cmp_id = '$cmpEsc'" : "";
 
     $sql = "SELECT
         kiri.*,
@@ -362,10 +350,11 @@ if ($action === 'list') {
         GROUP BY cmp_id, nomor_aju
     ) doc_inv ON kiri.cmp_id = doc_inv.cmp_id AND kiri.nomor_aju = doc_inv.nomor_aju
     LEFT JOIN (
-        SELECT nomor_aju, COUNT(1) AS jml
+        SELECT cmp_id, nomor_aju, COUNT(1) AS jml
         FROM bc_1ab2
-        GROUP BY nomor_aju
-    ) cekit ON kiri.nomor_aju = cekit.nomor_aju
+        $cmpWhereSub
+        GROUP BY cmp_id, nomor_aju
+    ) cekit ON kiri.cmp_id = cekit.cmp_id AND kiri.nomor_aju = cekit.nomor_aju
     LEFT JOIN bc_ceisa_data bcd ON kiri.nomor_aju = bcd.nomorAju
     $whereOuterSql
     ORDER BY kiri.tanggal_pernyataan DESC, kiri.nomor_aju DESC";
@@ -375,6 +364,42 @@ if ($action === 'list') {
     if ($res) {
         while ($row = $res->fetch_assoc()) {
             $data[] = $row;
+        }
+    }
+
+    // Resolusi & deteksi salah lokasi plant untuk setiap dokumen (Multi-Tenant PT FRAMAS INDONESIA)
+    if (!empty($data) && function_exists('resolveDocumentPlant')) {
+        $ajus = array_unique(array_filter(array_column($data, 'nomor_aju')));
+        $entitasByAju = [];
+        if (!empty($ajus)) {
+            $chunked = array_chunk($ajus, 300);
+            foreach ($chunked as $chunk) {
+                $escAjus = array_map(function($a) use ($koneksi) { return "'" . $koneksi->real_escape_string($a) . "'"; }, $chunk);
+                $qEnt = $koneksi->query("SELECT nomor_aju, kode_entitas, nama_entitas, alamat_entitas, nomor_ijin_entitas 
+                                          FROM bc_ceisa_entitas 
+                                          WHERE nomor_aju IN (" . implode(',', $escAjus) . ")");
+                if ($qEnt) {
+                    while ($e = $qEnt->fetch_assoc()) {
+                        $entitasByAju[$e['nomor_aju']][] = $e;
+                    }
+                }
+            }
+        }
+
+        foreach ($data as &$row) {
+            $eRows = $entitasByAju[$row['nomor_aju']] ?? [];
+            $resPlant = resolveDocumentPlant($row['nomor_aju'], $row['bc'], $row['cmp_id'], $eRows);
+            $row['target_cmp']      = $resPlant['plant'];
+            $row['target_ab']       = $resPlant['ab'];
+            $row['is_mismatch']     = $resPlant['is_mismatch'] ? 1 : 0;
+            $row['mismatch_reason'] = $resPlant['reason'];
+        }
+        unset($row);
+
+        if ($filter_stat === 'salah_lokasi') {
+            $data = array_values(array_filter($data, function($r) {
+                return !empty($r['is_mismatch']);
+            }));
         }
     }
     // Ambil flag IS_INV dan alert_it_inv_unposted perusahaan yang sedang aktif / difilter
@@ -732,28 +757,33 @@ if ($action === 'post_it') {
     // Tentukan arah AB
     // A: Inbound (20, 23, 40, 16, 262, 28, 611, 27IN)
     // B: Outbound (25, 261, 27, 30, 41, 33, 331, 613)
-    $inboundBcs = ['20', '23', '40', '16', '262', '28', '611', '27IN'];
-    $ab = in_array($kodeBc, $inboundBcs) ? 'A' : 'B';
+    // direction resolved by resolve_bc_direction_for_posting()
+    $dirInfo = resolve_bc_direction_for_posting($koneksi, $nomor_aju, $kodeBc, $h['cmp_id'] ?? '');
+    $ab = $dirInfo['ab'];
+    $normBc = $koneksi->real_escape_string($dirInfo['norm_bc']);
     $abLabel = ($ab === 'A') ? 'Laporan 1A - Pemasukan' : 'Laporan 1B - Pengeluaran';
+    $partnerName = resolve_bc_partner_name_for_posting($koneksi, $nomor_aju, $kodeBc, $ab);
+    $escPartner = $koneksi->real_escape_string($partnerName);
+    $namaBsExpr = ($partnerName !== '') ? "'$escPartner'" : "IFNULL(h.nama_pernyataan, 'PERUSAHAAN')";
 
     // Insert ke bc_1ab2 (Multi-tenancy dengan cmp_id)
     $sqlInsert = "INSERT INTO bc_1ab2 (
-        cmp_id, BC, NOMOR_DAFTAR, TANGGAL_DAFTAR, NO_BUKTI, TGL_BUKTI, NAMA_BS, KODE_BARANG, POS_TARIF, URAIAN, KLAS, UNIT, QTY, KURS, NILAI, AB, ID_HEADER, SJ, INVOICE, FAKTUR, NOMOR_AJU, SERI_BARANG, HARGA_PENYERAHAN, CIF, NETTO, SESUAI, QTY_AKTUAL, TGL_PROSES, NDPBM, GROSS
+        cmp_id, BC, NOMOR_DAFTAR, TANGGAL_DAFTAR, NO_BUKTI, TGL_BUKTI, NAMA_BS, KODE_BARANG, POS_TARIF, URAIAN, KLAS, UNIT, QTY, KURS, NILAI, AB, ID_HEADER, SJ, INVOICE, FAKTUR, NOMOR_AJU, SERI_BARANG, HARGA_PENYERAHAN, CIF, NETTO, SESUAI, QTY_AKTUAL, TGL_PROSES, NDPBM, GROSS, NOMOR_PO
     )
     SELECT 
         IFNULL(h.cmp_id, '') AS cmp_id,
-        h.kode_dokumen AS BC,
+        '$normBc' AS BC,
         h.nomor_daftar AS NOMOR_DAFTAR,
         h.tanggal_daftar AS TANGGAL_DAFTAR,
         IFNULL(d.nomor_dokumen, '-') AS NO_BUKTI,
         IFNULL(d.tanggal_dokumen, h.tanggal_pernyataan) AS TGL_BUKTI,
-        IFNULL(e.nama_entitas, IFNULL(h.nama_pernyataan, 'PERUSAHAAN')) AS NAMA_BS,
+        $namaBsExpr AS NAMA_BS,
         b.kode_barang,
         b.hs AS POS_TARIF,
         b.uraian,
         COALESCE(
-            (SELECT m.KLAS FROM bc_material m WHERE m.KODE_BARANG = b.kode_barang AND (m.cmp_id = h.cmp_id OR m.cmp_id = '' OR m.cmp_id IS NULL) AND m.KLAS IN (SELECT tipe FROM bc_tipe) LIMIT 1),
-            (SELECT t.tipe FROM bc_tipe t WHERE t.tipe = b.tipe LIMIT 1),
+            NULLIF(NULLIF(TRIM((SELECT m.KLAS FROM bc_material m WHERE m.KODE_BARANG = b.kode_barang AND (m.cmp_id = h.cmp_id OR m.cmp_id = '' OR m.cmp_id IS NULL) AND m.KLAS IN (SELECT tipe FROM bc_tipe WHERE tipe NOT IN ('', '-', '-- SEMUA KLAS --')) ORDER BY (m.cmp_id = h.cmp_id) DESC, (m.cmp_id != '') DESC LIMIT 1)), ''), '-'),
+            NULLIF(NULLIF(TRIM((SELECT t.tipe FROM bc_tipe t WHERE t.tipe = b.tipe AND t.tipe NOT IN ('', '-', '-- SEMUA KLAS --') LIMIT 1)), ''), '-'),
             IF('$ab' = 'A', 'Raw Materials', 'Finished Goods')
         ) AS KLAS,
         b.kode_satuan AS UNIT,
@@ -774,13 +804,28 @@ if ($action === 'post_it') {
         b.jumlah_satuan AS QTY_AKTUAL,
         h.tanggal_daftar AS TGL_PROSES,
         IFNULL(h.ndpbm, 1) AS NDPBM,
-        COALESCE(NULLIF(b.bruto, 0), NULLIF(h.bruto, 0), b.netto, 0) AS GROSS
+        COALESCE(NULLIF(b.bruto, 0), NULLIF(h.bruto, 0), b.netto, 0) AS GROSS,
+        COALESCE(dpo.po_no, '') AS NOMOR_PO
     FROM bc_ceisa_header h
     JOIN bc_ceisa_barang b ON h.nomor_aju = b.nomor_aju
     LEFT JOIN (
         SELECT nomor_aju, MIN(nomor_dokumen) AS nomor_dokumen, MIN(tanggal_dokumen) AS tanggal_dokumen
         FROM bc_ceisa_dokumen WHERE kode_dokumen IN ('380','217','230','999') GROUP BY nomor_aju
     ) d ON h.nomor_aju = d.nomor_aju
+    LEFT JOIN (
+        SELECT 
+            nomor_aju,
+            COALESCE(
+                MAX(CASE WHEN nomor_dokumen LIKE 'PO%' OR nomor_dokumen LIKE 'PO-%' OR nomor_dokumen LIKE 'PO/%' THEN nomor_dokumen END),
+                MAX(CASE WHEN kode_dokumen = '315' THEN nomor_dokumen END)
+            ) AS po_no
+        FROM bc_ceisa_dokumen
+        WHERE kode_dokumen = '315' 
+           OR nomor_dokumen LIKE 'PO%' 
+           OR nomor_dokumen LIKE 'PO-%' 
+           OR nomor_dokumen LIKE 'PO/%'
+        GROUP BY nomor_aju
+    ) dpo ON h.nomor_aju = dpo.nomor_aju
     LEFT JOIN (
         SELECT nomor_aju, MIN(nama_entitas) AS nama_entitas
         FROM bc_ceisa_entitas GROUP BY nomor_aju
@@ -1062,6 +1107,583 @@ if ($action === 'unpost_it') {
     exit;
 }
 
+// =========================================================================
+// 4c. POSTING ALL DOKUMEN (PEMASUKAN / PENGELUARAN DENGAN AUTO BALANCING)
+// =========================================================================
+
+// Helper Hitung Stok Realtime untuk Posting IT Inventory (PB f_stok2.srf)
+// Helper Resolve Arah Pabean (Inbound='A' vs Outbound='B') & Normalisasi Kode BC (62->262, 26->261, 27IN/27)
+if (!function_exists('resolve_bc_direction_for_posting')) {
+    function resolve_bc_direction_for_posting($koneksi, $nomor_aju, $kodeBc, $docCmp = '') {
+        $kc = strtoupper(trim((string)$kodeBc));
+        if ($kc === '62' || $kc === '262') return ['ab' => 'A', 'norm_bc' => '262'];
+        if ($kc === '26' || $kc === '261') return ['ab' => 'B', 'norm_bc' => '261'];
+        if ($kc === '27IN') return ['ab' => 'A', 'norm_bc' => '27'];
+        if (in_array($kc, ['20', '23', '40', '16', '28', '611', '613'], true)) {
+            return ['ab' => 'A', 'norm_bc' => $kc];
+        }
+        if ($kc === '27') {
+            $escAju = $koneksi->real_escape_string((string)$nomor_aju);
+            $hasSender = false;
+            $senderFramas = false;
+            $hasReceiver = false;
+            $receiverFramas = false;
+            $qEnt = $koneksi->query("SELECT kode_entitas, nama_entitas FROM bc_ceisa_entitas WHERE nomor_aju = '$escAju' AND kode_entitas IN ('3','7','8')");
+            if ($qEnt) {
+                while ($re = $qEnt->fetch_assoc()) {
+                    $ke = trim((string)($re['kode_entitas'] ?? ''));
+                    $ne = strtoupper(trim((string)($re['nama_entitas'] ?? '')));
+                    if ($ke === '3' || $ke === '7') {
+                        $hasSender = true;
+                        if (strpos($ne, 'FRAMAS') !== false) $senderFramas = true;
+                    } elseif ($ke === '8') {
+                        $hasReceiver = true;
+                        if (strpos($ne, 'FRAMAS') !== false) $receiverFramas = true;
+                    }
+                }
+            }
+            if ($hasReceiver && $receiverFramas && $hasSender && !$senderFramas) {
+                return ['ab' => 'A', 'norm_bc' => '27'];
+            }
+            if ($senderFramas && $receiverFramas && trim((string)$docCmp) !== '') {
+                $senderPlant = '';
+                if (strpos($nomor_aju, '0509270FRM01') === 0) $senderPlant = 'FRM-1';
+                elseif (strpos($nomor_aju, '0509270FRM02') === 0) $senderPlant = 'FRM-2';
+                elseif (strpos($nomor_aju, '0509270FRM03') === 0) $senderPlant = 'FRM-3';
+                if ($senderPlant !== '' && strcasecmp($senderPlant, trim((string)$docCmp)) !== 0) {
+                    return ['ab' => 'A', 'norm_bc' => '27'];
+                }
+            }
+            return ['ab' => 'B', 'norm_bc' => '27'];
+        }
+        return ['ab' => 'B', 'norm_bc' => $kc];
+    }
+}
+
+if (!function_exists('resolve_bc_partner_name_for_posting')) {
+    function resolve_bc_partner_name_for_posting($koneksi, $nomor_aju, $kodeBc, $ab) {
+        $escAju = $koneksi->real_escape_string((string)$nomor_aju);
+        $kc = strtoupper(trim((string)$kodeBc));
+        $isIn = (strtoupper(trim((string)$ab)) === 'A');
+        $byCode = [];
+        $q = $koneksi->query("SELECT kode_entitas, nama_entitas FROM bc_ceisa_entitas WHERE nomor_aju = '$escAju' ORDER BY CAST(kode_entitas AS UNSIGNED), seri");
+        if ($q) {
+            while ($r = $q->fetch_assoc()) {
+                $ke = trim((string)($r['kode_entitas'] ?? ''));
+                $ne = trim((string)($r['nama_entitas'] ?? ''));
+                if ($ke !== '' && $ne !== '' && !isset($byCode[$ke])) {
+                    $byCode[$ke] = $ne;
+                }
+            }
+        }
+        if ($kc === '27' || $kc === '27IN') {
+            $prio = $isIn ? ['9', '5', '3', '7', '2'] : ['8', '6'];
+        } elseif ($isIn) {
+            $prio = ['5', '9', '6', '10'];
+        } else {
+            $prio = ['8', '6'];
+        }
+        foreach ($prio as $k) {
+            if (!empty($byCode[$k])) return $byCode[$k];
+        }
+        return '';
+    }
+}
+
+if (!function_exists('build_transfer_inbound_sql_condition')) {
+    function build_transfer_inbound_sql_condition() {
+        $inboundList = "'20','23','40','16','262','62','28','611','613','27IN'";
+        return "(
+            h.kode_dokumen IN ($inboundList)
+            OR (
+                h.kode_dokumen = '27'
+                AND (
+                    (
+                        EXISTS (SELECT 1 FROM bc_ceisa_entitas er WHERE er.nomor_aju = h.nomor_aju AND er.kode_entitas = '8' AND UPPER(er.nama_entitas) LIKE '%FRAMAS%')
+                        AND NOT EXISTS (SELECT 1 FROM bc_ceisa_entitas es WHERE es.nomor_aju = h.nomor_aju AND es.kode_entitas IN ('3','7') AND UPPER(es.nama_entitas) LIKE '%FRAMAS%')
+                    )
+                    OR (
+                        EXISTS (SELECT 1 FROM bc_ceisa_entitas es2 WHERE es2.nomor_aju = h.nomor_aju AND es2.kode_entitas IN ('3','7') AND UPPER(es2.nama_entitas) LIKE '%FRAMAS%')
+                        AND EXISTS (SELECT 1 FROM bc_ceisa_entitas er2 WHERE er2.nomor_aju = h.nomor_aju AND er2.kode_entitas = '8' AND UPPER(er2.nama_entitas) LIKE '%FRAMAS%')
+                        AND (
+                            (h.nomor_aju LIKE '0509270FRM01%' AND h.cmp_id != 'FRM-1')
+                            OR (h.nomor_aju LIKE '0509270FRM02%' AND h.cmp_id != 'FRM-2')
+                            OR (h.nomor_aju LIKE '0509270FRM03%' AND h.cmp_id != 'FRM-3')
+                        )
+                    )
+                )
+            )
+        )";
+    }
+}
+
+if (!function_exists('lookup_material_klas_and_sat')) {
+    function lookup_material_klas_and_sat($koneksi, $kode_barang, $docCmp, &$cache) {
+        $kd = trim((string)$kode_barang);
+        $cmpKey = trim((string)$docCmp);
+        $cKey = $cmpKey . '|' . strtoupper($kd);
+        if (isset($cache[$cKey])) return $cache[$cKey];
+        $escKd = $koneksi->real_escape_string($kd);
+        $escCmp = $koneksi->real_escape_string($cmpKey);
+        $cmpCond = ($escCmp !== '') ? "AND (cmp_id = '$escCmp' OR cmp_id = '' OR cmp_id IS NULL) ORDER BY (cmp_id = '$escCmp') DESC, (cmp_id != '') DESC" : "";
+        $qK = $koneksi->query("SELECT KLAS, KODE_SATUAN FROM bc_material WHERE KODE_BARANG = '$escKd' $cmpCond LIMIT 1");
+        $klas = 'Finished Goods';
+        $sat = '';
+        if ($qK && ($rK = $qK->fetch_assoc())) {
+            if (!empty($rK['KLAS'])) $klas = trim($rK['KLAS']);
+            if (!empty($rK['KODE_SATUAN'])) $sat = trim($rK['KODE_SATUAN']);
+        }
+        $cache[$cKey] = ['klas' => $klas, 'sat' => $sat];
+        return $cache[$cKey];
+    }
+}
+
+if (!function_exists('get_stok_material_for_posting')) {
+    function get_stok_material_for_posting($koneksi, $kode_barang, $tgl = null, $cmp_id = '') {
+        if (!$tgl) $tgl = date('Y-m-d');
+        $yy = substr($tgl, 0, 4);
+        $escKode = $koneksi->real_escape_string($kode_barang);
+        $escTgl  = $koneksi->real_escape_string($tgl);
+        $escCmp  = $koneksi->real_escape_string($cmp_id);
+        $cmp1ab2 = !empty($escCmp) ? " AND (cmp_id = '$escCmp' OR cmp_id = '') " : "";
+        $cmpIssue = !empty($escCmp) ? " AND (ni.cmp_id = '$escCmp' OR ni.cmp_id = '') " : "";
+        $cmpSo0   = !empty($escCmp) ? " AND (cmp_id = '$escCmp' OR cmp_id = '') " : "";
+        $targetSat = '';
+        $qSat = $koneksi->query("SELECT KODE_SATUAN FROM bc_material WHERE KODE_BARANG = '$escKode' " . (!empty($escCmp) ? "AND (cmp_id = '$escCmp' OR cmp_id = '' OR cmp_id IS NULL) ORDER BY (cmp_id = '$escCmp') DESC, (cmp_id != '') DESC" : "") . " LIMIT 1");
+        if ($qSat && ($rSat = $qSat->fetch_assoc())) {
+            $targetSat = strtoupper(trim((string)($rSat['KODE_SATUAN'] ?? '')));
+        }
+        $escSat = $koneksi->real_escape_string($targetSat);
+        $unit1ab2  = ($targetSat !== '') ? " AND UPPER(TRIM(COALESCE(UNIT, ''))) = '$escSat' " : "";
+        $unitSo0   = ($targetSat !== '') ? " AND UPPER(TRIM(COALESCE(unit, ''))) = '$escSat' " : "";
+        $unitIssue = ($targetSat !== '') ? " AND (TRIM(COALESCE(na.sat, '')) = '' OR UPPER(TRIM(na.sat)) = '$escSat') " : "";
+
+        $sql = "SELECT COALESCE(SUM(stok), 0) AS current_stok FROM (
+            SELECT SUM(CASE WHEN ab = 'A' THEN QTY_AKTUAL ELSE QTY_AKTUAL * -1 END) AS stok
+            FROM bc_1ab2
+            WHERE SUBSTR(DATE_FORMAT(tgl_proses, '%Y-%m'), 1, 4) = '$yy' 
+              AND kode_barang = '$escKode'
+              AND tgl_proses <= '$escTgl'
+              $unit1ab2
+              $cmp1ab2
+            UNION ALL
+            SELECT stok_awal AS stok
+            FROM bc_so0
+            WHERE tahun = '$yy' AND kode_barang = '$escKode' $cmpSo0 $unitSo0
+            UNION ALL
+            SELECT SUM(CASE WHEN ni.ab = 'A' THEN na.qty ELSE na.qty * -1 END) AS stok
+            FROM bc_issue_hdr ni
+            JOIN bc_issue_dtl na ON ni.id = na.id_hdr
+            WHERE (ni.iscancel IS NULL OR ni.iscancel <> 'Y')
+              AND SUBSTR(ni.tgl, 1, 4) = '$yy'
+              AND na.kode_barang = '$escKode'
+              AND ni.tgl <= '$escTgl'
+              $cmpIssue
+              $unitIssue
+        ) xx";
+
+        $res = @$koneksi->query($sql);
+        if ($res && $row = $res->fetch_assoc()) {
+            return floatval($row['current_stok']);
+        }
+        return 0;
+    }
+}
+
+// Helper Post Single AJU ke bc_1ab2
+if (!function_exists('post_single_aju_to_1ab2')) {
+    function post_single_aju_to_1ab2($koneksi, $nomor_aju, $ab_direction = null) {
+        $escAju = $koneksi->real_escape_string($nomor_aju);
+        $hRes = $koneksi->query("SELECT cmp_id, kode_dokumen, nomor_daftar, tanggal_daftar, ndpbm, nama_pernyataan, tanggal_pernyataan, kode_valuta, bruto FROM bc_ceisa_header WHERE nomor_aju = '$escAju' LIMIT 1");
+        if (!$hRes || $hRes->num_rows === 0) return ['status' => false, 'error' => "Dokumen AJU $nomor_aju tidak ditemukan di database."];
+        $h = $hRes->fetch_assoc();
+        $kodeBc = trim($h['kode_dokumen'] ?? '');
+        $noDaftar = trim($h['nomor_daftar'] ?? '');
+        $tglDaftar = trim($h['tanggal_daftar'] ?? '');
+
+        if (empty($noDaftar) || $noDaftar === '-' || empty($tglDaftar) || $tglDaftar === '-' || strpos($tglDaftar, '0000-00-00') === 0) {
+            return ['status' => false, 'error' => "Dokumen AJU $nomor_aju belum memiliki Nomor/Tanggal Daftar valid."];
+        }
+
+        // direction resolved by resolve_bc_direction_for_posting()
+        $dirInfo = resolve_bc_direction_for_posting($koneksi, $nomor_aju, $kodeBc, $h['cmp_id'] ?? '');
+        $ab = $ab_direction ? $ab_direction : $dirInfo['ab'];
+        $normBc = $koneksi->real_escape_string($dirInfo['norm_bc']);
+        $escDocCmp = $koneksi->real_escape_string($h['cmp_id'] ?? '');
+        $partnerName = resolve_bc_partner_name_for_posting($koneksi, $nomor_aju, $kodeBc, $ab);
+        $escPartner = $koneksi->real_escape_string($partnerName);
+        $namaBsExpr = ($partnerName !== '') ? "'$escPartner'" : "IFNULL(h.nama_pernyataan, 'PERUSAHAAN')";
+
+        $sqlInsert = "INSERT IGNORE INTO bc_1ab2 (
+            cmp_id, BC, NOMOR_DAFTAR, TANGGAL_DAFTAR, NO_BUKTI, TGL_BUKTI, NAMA_BS, KODE_BARANG, POS_TARIF, URAIAN, KLAS, UNIT, QTY, KURS, NILAI, AB, ID_HEADER, SJ, INVOICE, FAKTUR, NOMOR_AJU, SERI_BARANG, HARGA_PENYERAHAN, CIF, NETTO, SESUAI, QTY_AKTUAL, TGL_PROSES, NDPBM, GROSS, NOMOR_PO
+        )
+        SELECT 
+            IFNULL(h.cmp_id, '') AS cmp_id,
+            '$normBc' AS BC,
+            h.nomor_daftar AS NOMOR_DAFTAR,
+            h.tanggal_daftar AS TANGGAL_DAFTAR,
+            IFNULL(d.nomor_dokumen, '-') AS NO_BUKTI,
+            IFNULL(d.tanggal_dokumen, h.tanggal_pernyataan) AS TGL_BUKTI,
+            $namaBsExpr AS NAMA_BS,
+            b.kode_barang,
+            b.hs AS POS_TARIF,
+            b.uraian,
+            COALESCE(
+                NULLIF(NULLIF(TRIM((SELECT m.KLAS FROM bc_material m WHERE m.KODE_BARANG = b.kode_barang AND (m.cmp_id = h.cmp_id OR m.cmp_id = '' OR m.cmp_id IS NULL) AND m.KLAS IN (SELECT tipe FROM bc_tipe WHERE tipe NOT IN ('', '-', '-- SEMUA KLAS --')) ORDER BY (m.cmp_id = h.cmp_id) DESC, (m.cmp_id != '') DESC LIMIT 1)), ''), '-'),
+                NULLIF(NULLIF(TRIM((SELECT t.tipe FROM bc_tipe t WHERE t.tipe = b.tipe AND t.tipe NOT IN ('', '-', '-- SEMUA KLAS --') LIMIT 1)), ''), '-'),
+                IF('$ab' = 'A', 'Raw Materials', 'Finished Goods')
+            ) AS KLAS,
+            b.kode_satuan AS UNIT,
+            b.jumlah_satuan AS QTY,
+            IFNULL(h.kode_valuta, 'IDR') AS KURS,
+            IF(IFNULL(h.kode_valuta, 'IDR') != 'IDR', COALESCE(NULLIF(b.cif, 0), NULLIF(b.fob, 0), NULLIF(b.harga_ekspor, 0), NULLIF(b.nilai_barang, 0), b.harga_penyerahan, 0), COALESCE(NULLIF(b.harga_penyerahan, 0), NULLIF(b.cif_rupiah, 0), NULLIF(b.cif, 0), 0)) AS NILAI,
+            '$ab' AS AB,
+            h.nomor_aju AS ID_HEADER,
+            '' AS SJ,
+            IFNULL(d.nomor_dokumen, '') AS INVOICE,
+            '' AS FAKTUR,
+            h.nomor_aju AS NOMOR_AJU,
+            b.seri_barang,
+            IF(IFNULL(b.harga_penyerahan, 0) > 0, b.harga_penyerahan, IF(IFNULL(b.cif_rupiah, 0) > 0, b.cif_rupiah, COALESCE(NULLIF(b.cif, 0), NULLIF(b.fob, 0), NULLIF(b.harga_ekspor, 0), NULLIF(b.nilai_barang, 0), 0) * IFNULL(h.ndpbm, 1))) AS HARGA_PENYERAHAN,
+            IFNULL(b.cif, 0) AS CIF,
+            IFNULL(b.netto, 0) AS NETTO,
+            'Y' AS SESUAI,
+            b.jumlah_satuan AS QTY_AKTUAL,
+            h.tanggal_daftar AS TGL_PROSES,
+            IFNULL(h.ndpbm, 1) AS NDPBM,
+            COALESCE(NULLIF(b.bruto, 0), NULLIF(h.bruto, 0), b.netto, 0) AS GROSS,
+            COALESCE(dpo.po_no, '') AS NOMOR_PO
+        FROM bc_ceisa_header h
+        JOIN bc_ceisa_barang b ON h.nomor_aju = b.nomor_aju
+        LEFT JOIN (
+            SELECT nomor_aju, MIN(nomor_dokumen) AS nomor_dokumen, MIN(tanggal_dokumen) AS tanggal_dokumen
+            FROM bc_ceisa_dokumen WHERE kode_dokumen IN ('380','217','230','999') GROUP BY nomor_aju
+        ) d ON h.nomor_aju = d.nomor_aju
+        LEFT JOIN (
+            SELECT nomor_aju, MIN(nama_entitas) AS nama_entitas
+            FROM bc_ceisa_entitas GROUP BY nomor_aju
+        ) e ON h.nomor_aju = e.nomor_aju
+        LEFT JOIN (
+            SELECT nomor_aju,
+                COALESCE(
+                    MAX(CASE WHEN nomor_dokumen LIKE 'PO%' OR nomor_dokumen LIKE 'PO-%' OR nomor_dokumen LIKE 'PO/%' THEN nomor_dokumen END),
+                    MAX(CASE WHEN kode_dokumen = '315' THEN nomor_dokumen END)
+                ) AS po_no
+            FROM bc_ceisa_dokumen
+            WHERE kode_dokumen = '315' OR nomor_dokumen LIKE 'PO%' OR nomor_dokumen LIKE 'PO-%' OR nomor_dokumen LIKE 'PO/%'
+            GROUP BY nomor_aju
+        ) dpo ON h.nomor_aju = dpo.nomor_aju
+        WHERE h.nomor_aju = '$escAju'";
+
+        try {
+            $koneksi->query("DELETE FROM bc_1ab2 WHERE nomor_aju = '$escAju'" . (!empty($escDocCmp) ? " AND cmp_id = '$escDocCmp'" : ""));
+            $ok = $koneksi->query($sqlInsert);
+            if ($ok) {
+                $koneksi->query("INSERT INTO bc_ceisa_aju_posted (cmp_id, nomor_aju, waktu, bc, nomor_daftar, tanggal_daftar) 
+                                 VALUES ('{$h['cmp_id']}', '$escAju', NOW(), '$kodeBc', '$noDaftar', '$tglDaftar')
+                                 ON DUPLICATE KEY UPDATE nomor_daftar = VALUES(nomor_daftar), tanggal_daftar = VALUES(tanggal_daftar)");
+                return ['status' => true, 'ab' => $ab];
+            }
+            return ['status' => false, 'error' => $koneksi->error];
+        } catch (\Throwable $e) {
+            return ['status' => false, 'error' => $e->getMessage()];
+        }
+    }
+}
+
+// 4c.1 PREVIEW POSTING ALL
+if ($action === 'preview_post_all') {
+    header('Content-Type: application/json; charset=utf-8');
+    set_time_limit(180);
+    $direction = trim($_POST['direction'] ?? 'inbound');
+    $cmp_id = trim($_POST['cmp_id'] ?? $sessionCmpId);
+    $escCmp = $koneksi->real_escape_string($cmp_id);
+    $cmpWhere = !empty($escCmp) ? "AND (h.cmp_id = '$escCmp')" : "";
+
+    $inboundCond = build_transfer_inbound_sql_condition();
+    $dirWhere = ($direction === 'inbound') 
+        ? "AND $inboundCond" 
+        : "AND NOT $inboundCond";
+
+    $sql = "
+        SELECT h.nomor_aju, h.kode_dokumen, h.nomor_daftar, h.tanggal_daftar, h.nama_pernyataan, h.cmp_id,
+               IFNULL(e.nama_entitas, h.nama_pernyataan) AS nama_entitas,
+               (SELECT COUNT(1) FROM bc_ceisa_barang b WHERE b.nomor_aju = h.nomor_aju) AS jml_barang
+        FROM bc_ceisa_header h
+        LEFT JOIN bc_1ab2 a ON h.nomor_aju = a.nomor_aju AND (a.cmp_id = h.cmp_id OR h.cmp_id = '')
+        LEFT JOIN (
+            SELECT nomor_aju, MIN(nama_entitas) AS nama_entitas 
+            FROM bc_ceisa_entitas WHERE kode_entitas IN ('3','7','8','9') 
+            GROUP BY nomor_aju
+        ) e ON h.nomor_aju = e.nomor_aju
+        WHERE a.nomor_aju IS NULL
+          $dirWhere
+          $cmpWhere
+        ORDER BY h.tanggal_daftar ASC, h.nomor_daftar ASC
+    ";
+
+    $res = $koneksi->query($sql);
+    $ready = [];
+    $skipped = [];
+
+    if ($res) {
+        while ($r = $res->fetch_assoc()) {
+            $nd = trim($r['nomor_daftar'] ?? '');
+            $td = trim($r['tanggal_daftar'] ?? '');
+            $isComplete = (!empty($nd) && $nd !== '-' && !empty($td) && $td !== '-' && strpos($td, '0000-00-00') !== 0);
+
+            if ($isComplete) {
+                $ready[] = $r;
+            } else {
+                $r['alasan_skip'] = (empty($nd) || $nd === '-') ? 'Nomor Daftar kosong' : 'Tanggal Daftar kosong';
+                $skipped[] = $r;
+            }
+        }
+    }
+
+    $deficitItems = [];
+    $totalDeficitQty = 0;
+
+    // Khusus Outbound: Simulasikan Kebutuhan Auto Balancing Stok
+    if ($direction === 'outbound' && count($ready) > 0) {
+        $stockAdj = [];
+        $matKlasCache = [];
+
+        foreach ($ready as $doc) {
+            $aju = $doc['nomor_aju'];
+            $escAju = $koneksi->real_escape_string($aju);
+            $docTgl = substr(trim($doc['tanggal_daftar']), 0, 10);
+            $docCmp = trim($doc['cmp_id'] ?? $cmp_id);
+            $escDocCmp = $koneksi->real_escape_string($docCmp);
+            $docYr = substr($docTgl, 0, 4);
+
+            $qItems = $koneksi->query("SELECT kode_barang, uraian, jumlah_satuan, kode_satuan, cif, harga_penyerahan FROM bc_ceisa_barang WHERE nomor_aju = '$escAju' ORDER BY seri_barang ASC");
+            if ($qItems) {
+                while ($it = $qItems->fetch_assoc()) {
+                    $kd = trim($it['kode_barang'] ?? '');
+                    if (empty($kd)) continue;
+                    $qty = floatval($it['jumlah_satuan'] ?? 0);
+                    if ($qty <= 0) continue;
+
+                    $stockKey = $docCmp . '|' . $docYr . '|' . strtoupper($kd);
+                    $curStok = get_stok_material_for_posting($koneksi, $kd, $docTgl, $docCmp) + ($stockAdj[$stockKey] ?? 0.0);
+
+                    if ($curStok < $qty) {
+                        $def = $qty - $curStok;
+                        $matMeta = lookup_material_klas_and_sat($koneksi, $kd, $docCmp, $matKlasCache);
+                        $totalDeficitQty += $def;
+
+                        $deficitItems[] = [
+                            'nomor_aju'    => $aju,
+                            'nomor_daftar' => $doc['nomor_daftar'],
+                            'kode_dokumen' => $doc['kode_dokumen'],
+                            'tanggal'      => $docTgl,
+                            'kode_barang'  => $kd,
+                            'uraian'       => $it['uraian'] ?? '',
+                            'satuan'       => !empty($matMeta['sat']) ? $matMeta['sat'] : ($it['kode_satuan'] ?? 'PCE'),
+                            'stok_awal'    => $curStok,
+                            'qty_keluar'   => $qty,
+                            'defisit'      => $def,
+                            'klas'         => $matMeta['klas']
+                        ];
+
+                        $stockAdj[$stockKey] = ($stockAdj[$stockKey] ?? 0.0) + $def;
+                    }
+                    $stockAdj[$stockKey] = ($stockAdj[$stockKey] ?? 0.0) - $qty;
+                }
+            }
+        }
+    }
+
+    echo json_encode([
+        'status'               => 'OK',
+        'direction'            => $direction,
+        'direction_label'      => ($direction === 'inbound') ? 'Pemasukan (Inbound)' : 'Pengeluaran (Outbound)',
+        'total_found'          => count($ready) + count($skipped),
+        'total_ready'          => count($ready),
+        'total_skipped'        => count($skipped),
+        'ready_preview'        => array_slice($ready, 0, 50),
+        'skipped_preview'      => array_slice($skipped, 0, 30),
+        'total_balanced_items' => count($deficitItems),
+        'total_balanced_qty'   => $totalDeficitQty,
+        'deficit_preview'      => array_slice($deficitItems, 0, 50)
+    ]);
+    exit;
+}
+
+// 4c.2 EKSEKUSI POSTING ALL
+if ($action === 'exec_post_all') {
+    header('Content-Type: application/json; charset=utf-8');
+    set_time_limit(0); ini_set('max_execution_time', '0');
+    ini_set('memory_limit', '512M');
+
+    $direction = trim($_POST['direction'] ?? 'inbound');
+    $cmp_id = trim($_POST['cmp_id'] ?? $sessionCmpId);
+    $autoBalance = intval($_POST['auto_balance'] ?? 1);
+    $escCmp = $koneksi->real_escape_string($cmp_id);
+    $cmpWhere = !empty($escCmp) ? "AND (h.cmp_id = '$escCmp')" : "";
+
+    $inboundCond = build_transfer_inbound_sql_condition();
+    $dirWhere = ($direction === 'inbound') 
+        ? "AND $inboundCond" 
+        : "AND NOT $inboundCond";
+
+    $sql = "
+        SELECT h.nomor_aju, h.kode_dokumen, h.nomor_daftar, h.tanggal_daftar, h.cmp_id
+        FROM bc_ceisa_header h
+        LEFT JOIN bc_1ab2 a ON h.nomor_aju = a.nomor_aju AND (a.cmp_id = h.cmp_id OR h.cmp_id = '')
+        WHERE a.nomor_aju IS NULL
+          $dirWhere
+          $cmpWhere
+          AND (h.nomor_daftar IS NOT NULL AND h.nomor_daftar != '' AND h.nomor_daftar != '-')
+          AND (h.tanggal_daftar IS NOT NULL AND h.tanggal_daftar != '' AND h.tanggal_daftar != '-' AND h.tanggal_daftar NOT LIKE '0000-00-00%')
+        ORDER BY h.tanggal_daftar ASC, h.nomor_daftar ASC
+    ";
+
+    $res = $koneksi->query($sql);
+    $docsToProcess = [];
+    if ($res) {
+        while ($r = $res->fetch_assoc()) $docsToProcess[] = $r;
+    }
+
+    if (empty($docsToProcess)) {
+        echo json_encode(['status' => 'ERROR', 'message' => 'Tidak ada dokumen yang siap diposting. Pastikan dokumen memiliki Nomor dan Tanggal Daftar.']);
+        exit;
+    }
+
+    $successCount = 0;
+    $errorCount = 0;
+    $errors = [];
+    $totalBalancedHeaders = 0;
+    $totalBalancedItems = 0;
+    $totalBalancedQty = 0;
+
+    if ($direction === 'inbound') {
+        foreach ($docsToProcess as $doc) {
+            $pRes = post_single_aju_to_1ab2($koneksi, $doc['nomor_aju'], 'A');
+            if ($pRes['status']) {
+                $successCount++;
+            } else {
+                $errorCount++;
+                if (count($errors) < 10) $errors[] = "AJU {$doc['nomor_aju']}: " . $pRes['error'];
+            }
+        }
+    } else {
+        $stockAdj = [];
+        $matKlasCache = [];
+
+        $yy = date('y');
+        $prefix = 'BAL' . $yy . '-';
+        $nextBalSeq = 1;
+        $qMax = $koneksi->query("SELECT no_bukti FROM bc_issue_hdr WHERE no_bukti LIKE '{$prefix}%' " . ($escCmp !== '' ? "AND (cmp_id = '$escCmp' OR cmp_id = '')" : "") . " ORDER BY no_bukti DESC LIMIT 1");
+        if ($qMax && $rM = $qMax->fetch_assoc()) {
+            $num = intval(substr($rM['no_bukti'], strlen($prefix)));
+            if ($num > 0) $nextBalSeq = $num + 1;
+        }
+
+        foreach ($docsToProcess as $doc) {
+            $aju = $doc['nomor_aju'];
+            $escAju = $koneksi->real_escape_string($aju);
+            $docTgl = substr(trim($doc['tanggal_daftar']), 0, 10);
+            $docCmp = trim($doc['cmp_id'] ?? $cmp_id);
+            $escDocCmp = $koneksi->real_escape_string($docCmp);
+            $docYr = substr($docTgl, 0, 4);
+            $docBc = trim($doc['kode_dokumen']);
+            $docNoDaftar = trim($doc['nomor_daftar']);
+
+            $docDeficits = [];
+            $stockAdj = [];
+
+            $qItems = $koneksi->query("SELECT kode_barang, uraian, jumlah_satuan, kode_satuan, cif, harga_penyerahan, seri_barang FROM bc_ceisa_barang WHERE nomor_aju = '$escAju' ORDER BY seri_barang ASC");
+            if ($qItems) {
+                while ($it = $qItems->fetch_assoc()) {
+                    $kd = trim($it['kode_barang'] ?? '');
+                    if (empty($kd)) continue;
+                    $qty = floatval($it['jumlah_satuan'] ?? 0);
+                    if ($qty <= 0) continue;
+
+                    $stockKey = $docCmp . '|' . $docYr . '|' . strtoupper($kd);
+                    $curStok = get_stok_material_for_posting($koneksi, $kd, $docTgl, $docCmp) + ($stockAdj[$stockKey] ?? 0.0);
+
+                    if ($autoBalance && $curStok < $qty) {
+                        $def = $qty - $curStok;
+                        $matMeta = lookup_material_klas_and_sat($koneksi, $kd, $docCmp, $matKlasCache);
+
+                        $docDeficits[] = [
+                            'kode_barang' => $kd,
+                            'uraian'      => $it['uraian'] ?? '',
+                            'satuan'      => !empty($matMeta['sat']) ? $matMeta['sat'] : ($it['kode_satuan'] ?? 'PCE'),
+                            'deficit'     => $def,
+                            'harga'       => floatval($it['harga_penyerahan'] ?? ($it['cif'] ?? 0)),
+                            'klas'        => $matMeta['klas']
+                        ];
+
+                        $stockAdj[$stockKey] = ($stockAdj[$stockKey] ?? 0.0) + $def;
+                    }
+                    $stockAdj[$stockKey] = ($stockAdj[$stockKey] ?? 0.0) - $qty;
+                }
+            }
+
+            if (!empty($docDeficits)) {
+                $hdrId = bin2hex(random_bytes(16));
+                $balNo = sprintf('%s%05d', $prefix, $nextBalSeq++);
+                $primaryKlas = $docDeficits[0]['klas'] ?? 'Finished Goods';
+                $dept = (strpos(strtolower($primaryKlas), 'finish') !== false) ? 'GUDANG_FG' : ((strpos(strtolower($primaryKlas), 'raw') !== false) ? 'GUDANG' : 'PRODUKSI');
+
+                $insHdr = $koneksi->query("
+                    INSERT INTO bc_issue_hdr (id, cmp_id, tgl, no_bukti, dept, AB, klas, pic, setby, note)
+                    VALUES ('$hdrId', '$escDocCmp', '$docTgl', '$balNo', '$dept', 'A', '$primaryKlas', 'AUTO BALANCING', 'SYSTEM', 'Auto Balancing Stok BC {$docBc} No. {$docNoDaftar} AJU {$aju}')
+                ");
+
+                if ($insHdr) {
+                    $totalBalancedHeaders++;
+                    foreach ($docDeficits as $dIdx => $dItem) {
+                        $dtlId = bin2hex(random_bytes(16));
+                        $escKd = $koneksi->real_escape_string($dItem['kode_barang']);
+                        $escUr = $koneksi->real_escape_string(substr((string)$dItem['uraian'], 0, 200));
+                        $escSat = $koneksi->real_escape_string(substr((string)$dItem['satuan'], 0, 5));
+                        $escNoteDtl = $koneksi->real_escape_string(substr('Penyeimbang defisit stok (' . number_format(floatval($dItem['deficit']), 2) . ')', 0, 60));
+                        // $escSat sanitized above
+                        $dQty = floatval($dItem['deficit']);
+                        $dHarga = floatval($dItem['harga']);
+                        $dSeq = $dIdx + 1;
+
+                        $koneksi->query("
+                            INSERT INTO bc_issue_dtl (id, id_hdr, kode_barang, nama_barang, qty, sat, note, cmp_id, setby, seq, harga)
+                            VALUES ('$dtlId', '$hdrId', '$escKd', '$escUr', $dQty, '$escSat', '$escNoteDtl', '$escDocCmp', 'SYSTEM', $dSeq, $dHarga)
+                        ");
+
+                        $totalBalancedItems++;
+                        $totalBalancedQty += $dQty;
+                    }
+                }
+            }
+
+            $pRes = post_single_aju_to_1ab2($koneksi, $aju, 'B');
+            if ($pRes['status']) {
+                $successCount++;
+            } else {
+                $errorCount++;
+                if (count($errors) < 10) $errors[] = "AJU {$aju}: " . $pRes['error'];
+            }
+        }
+    }
+
+    echo json_encode([
+        'status'                 => 'OK',
+        'direction'              => $direction,
+        'success_count'          => $successCount,
+        'error_count'            => $errorCount,
+        'errors'                 => $errors,
+        'total_balanced_headers' => $totalBalancedHeaders,
+        'total_balanced_items'   => $totalBalancedItems,
+        'total_balanced_qty'     => $totalBalancedQty,
+        'message'                => "Berhasil memposting $successCount dokumen " . (($direction === 'inbound') ? 'Pemasukan' : 'Pengeluaran') . " ke IT Inventory!" . (($totalBalancedItems > 0) ? " Dilengkapi $totalBalancedItems item penyeimbang otomatis ($totalBalancedHeaders bukti BAL) sehingga stok tidak minus." : "")
+    ]);
+    exit;
+}
+
+
 if ($action === 'set_h2h') {
     header('Content-Type: application/json; charset=utf-8');
     $nomor_aju = trim($_POST['nomor_aju'] ?? '');
@@ -1166,6 +1788,7 @@ if ($action === 'copy_aju') {
                     foreach ($row as $k => $v) {
                         if ($v !== null && (strpos($k, 'tanggal') !== false || strpos($k, 'tgl') !== false || $k === 'jatuh_tempo')) {
                             require_once __DIR__ . '/CeisaJsonBuilder.php';
+require_once __DIR__ . '/plant_validator_helper.php';
                             $v = CeisaJsonBuilder::normalizeDateStr($v);
                         }
                         $cols[] = "`$k`";
@@ -1348,6 +1971,78 @@ if ($action === 'preview_json') {
 // 6b. CETAK DOKUMEN / FORMULIR RESMI CEISA 4.0
 if ($action === 'cetak_formulir') {
     require_once __DIR__ . '/daftar_dokumen.php';
+    exit;
+}
+
+// 6d. CEK DOKUMEN SALAH LOKASI PLANT (MULTI-TENANT VALIDATION)
+if ($action === 'check_plant_mismatches') {
+    header('Content-Type: application/json; charset=utf-8');
+    $filter_cmp = trim($_GET['cmp_id'] ?? '');
+    $filter_per = trim($_GET['periode'] ?? '');
+    
+    if (!$isAdmin && !empty($sessionCmpId)) {
+        $filter_cmp = $sessionCmpId;
+    }
+
+    $mismatches = getPlantMismatches($koneksi, $filter_cmp, $filter_per);
+    echo json_encode([
+        'status' => 'OK',
+        'count'  => count($mismatches),
+        'data'   => $mismatches
+    ]);
+    exit;
+}
+
+// 6e. REVISI LOKASI PLANT DOKUMEN TUNGGAL
+if ($action === 'reassign_plant') {
+    header('Content-Type: application/json; charset=utf-8');
+    $nomor_aju  = trim($_REQUEST['nomor_aju'] ?? '');
+    $target_cmp = strtoupper(trim($_REQUEST['target_cmp'] ?? ''));
+
+    if (empty($nomor_aju)) {
+        echo json_encode(['status' => false, 'message' => 'Nomor AJU tidak boleh kosong.']);
+        exit;
+    }
+    if (empty($target_cmp)) {
+        echo json_encode(['status' => false, 'message' => 'Plant tujuan (target_cmp) tidak boleh kosong.']);
+        exit;
+    }
+
+    $res = reassignDocumentPlant($koneksi, $nomor_aju, $target_cmp);
+    echo json_encode($res);
+    exit;
+}
+
+// 6f. REVISI SEMUA DOKUMEN SALAH LOKASI (BATCH REASSIGN)
+if ($action === 'reassign_all_mismatches') {
+    header('Content-Type: application/json; charset=utf-8');
+    $filter_cmp = trim($_REQUEST['cmp_id'] ?? '');
+    $filter_per = trim($_REQUEST['periode'] ?? '');
+
+    if (!$isAdmin && !empty($sessionCmpId)) {
+        $filter_cmp = $sessionCmpId;
+    }
+
+    $mismatches = getPlantMismatches($koneksi, $filter_cmp, $filter_per);
+    $success = 0;
+    $errors  = [];
+
+    foreach ($mismatches as $m) {
+        $res = reassignDocumentPlant($koneksi, $m['nomor_aju'], $m['target_cmp']);
+        if ($res['status']) {
+            $success++;
+        } else {
+            $errors[] = $m['nomor_aju'] . ': ' . ($res['message'] ?? 'Gagal');
+        }
+    }
+
+    echo json_encode([
+        'status'  => true,
+        'total'   => count($mismatches),
+        'success' => $success,
+        'errors'  => $errors,
+        'message' => "Berhasil memindahkan $success dari " . count($mismatches) . " dokumen salah lokasi."
+    ]);
     exit;
 }
 
@@ -2868,9 +3563,14 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
                         <button type="button" class="ant-btn ant-btn-warning" onclick="unpostItInventoryActiveAju()" title="Batalkan Posting IT Inventory untuk Membuka Kunci Edit">
                             <span>&#128228; Unposting</span>
                         </button>
+                        
                         <button type="button" class="ant-btn ant-btn-new-aju" onclick="openEditorForm()" title="Buka Form Entri AJU Baru">
                             <i class="fa-solid fa-circle-plus" style="margin-right:4px; font-size:11.5px; color:#ffe58f;"></i>
                             <span>Entri AJU Baru</span>
+                        </button>
+                        <button type="button" class="ant-btn" id="btnValidasiPlant" onclick="openValidasiPlantModal()" title="Cek & Validasi Dokumen Salah Lokasi Plant">
+                            <span>🏢 Validasi Plant</span>
+                            <span class="badge-count" id="badgePlantMismatch" style="display:none; background:#ff4d4f; color:#fff; border-radius:10px; padding:1px 6px; font-size:10px; margin-left:4px; font-weight:700;">0</span>
                         </button>
                         <button type="button" class="ant-btn" id="btnRekapDokumen" onclick="toggleRekapDokumen()" title="Tampilkan Rekapitulasi Dokumen">
                             <span>📊 Rekap Dokumen</span>
@@ -2928,6 +3628,7 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
                                 <option value="posted">Sudah Diposting H2H</option>
                                 <option value="it_inv">Sudah Masuk IT Inventory</option>
                                 <option value="not_it_inv">Belum Masuk IT Inventory</option>
+                                <option value="salah_lokasi">⚠️ Salah Lokasi Plant</option>
                             </select>
                         </div>
 
@@ -3383,6 +4084,254 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
         </div>
     </div>
 
+        <!-- MODAL 6: POSTING ALL DOKUMEN & AUTO BALANCING STOK -->
+    <div class="modal-overlay" id="modalPostingAll" style="z-index: 1055;">
+        <div class="modal" style="max-width: 940px; width: 95%; max-height: 90vh; display: flex; flex-direction: column; box-shadow: 0 10px 30px rgba(0,0,0,0.3);">
+            <div class="modal-header" style="background:var(--bg-base); border-bottom:1px solid var(--border-color); padding:10px 16px;">
+                <h3 id="paModalTitle" style="font-size:12px; font-weight:700; color:var(--text-main); display:flex; align-items:center; gap:8px;">
+                    <i class="fa-solid fa-boxes-stacked" style="color:#08979c;"></i> Posting All Dokumen ke IT Inventory
+                </h3>
+                <button type="button" class="ant-btn ant-btn-sm" onclick="closeModal('modalPostingAll')">&times;</button>
+            </div>
+            
+            <div class="modal-body" style="padding:14px 16px; overflow-y:auto; flex:1;">
+                <!-- Loading State -->
+                <div id="paLoadingArea" style="display:none; text-align:center; padding:35px 20px;">
+                    <div style="font-size:26px; color:#1890ff; margin-bottom:10px;"><i class="fa-solid fa-spinner fa-spin"></i></div>
+                    <div id="paLoadingText" style="font-size:11px; font-weight:600; color:var(--text-main);">Memindai status dokumen &amp; kalkulasi stok realtime...</div>
+                    <div style="font-size:9.5px; color:var(--text-muted); margin-top:4px;">Mohon tunggu, proses kalkulasi audit pabean sedang berjalan.</div>
+                </div>
+
+                <!-- Main Content Area -->
+                <div id="paContentArea">
+                    <!-- KPI Cards Summary -->
+                    <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap:8px; margin-bottom:12px;">
+                        <div style="background:var(--bg-base); border:1px solid var(--border-color); border-radius:4px; padding:6px 10px; text-align:center;">
+                            <div style="font-size:8.5px; color:var(--text-muted); font-weight:600; text-transform:uppercase;">Total Dokumen</div>
+                            <div id="paKpiTotal" style="font-size:15px; font-weight:800; color:var(--text-main); margin-top:2px;">0</div>
+                        </div>
+                        <div style="background:rgba(82,196,26,0.08); border:1px solid #b7eb8f; border-radius:4px; padding:6px 10px; text-align:center;">
+                            <div style="font-size:8.5px; color:#389e0d; font-weight:600; text-transform:uppercase;">Siap Diposting</div>
+                            <div id="paKpiReady" style="font-size:15px; font-weight:800; color:#52c41a; margin-top:2px;">0</div>
+                        </div>
+                        <div style="background:rgba(250,140,22,0.08); border:1px solid #ffd591; border-radius:4px; padding:6px 10px; text-align:center;">
+                            <div style="font-size:8.5px; color:#d46b08; font-weight:600; text-transform:uppercase;">Belum Respon / Dilewati</div>
+                            <div id="paKpiSkipped" style="font-size:15px; font-weight:800; color:#fa8c16; margin-top:2px;">0</div>
+                        </div>
+                        <div id="paKpiBoxDeficit" style="display:none; background:rgba(114,46,209,0.08); border:1px solid #d3adf7; border-radius:4px; padding:6px 10px; text-align:center;">
+                            <div style="font-size:8.5px; color:#722ed1; font-weight:600; text-transform:uppercase;">🛡️ Defisit Di-Balance</div>
+                            <div id="paKpiDeficit" style="font-size:15px; font-weight:800; color:#722ed1; margin-top:2px;">0</div>
+                        </div>
+                    </div>
+
+                    <!-- Dynamic Alert Info -->
+                    <div id="paAlertBanner" style="background:#e6f7ff; border:1px solid #91d5ff; border-radius:4px; padding:8px 12px; margin-bottom:12px; font-size:10px; line-height:1.5; color:#0050b3;">
+                        <span id="paAlertText">-</span>
+                    </div>
+
+                    <!-- Tabs Navigasi Preview -->
+                    <div style="display:flex; gap:6px; border-bottom:1px solid var(--border-color); margin-bottom:10px;">
+                        <button type="button" class="ant-btn ant-btn-sm" id="btnPaTabReady" onclick="switchPaTab('ready')" style="font-weight:600; border-bottom-left-radius:0; border-bottom-right-radius:0; border-bottom:none;">
+                            <i class="fa-solid fa-list-check" style="color:#52c41a;"></i> Dokumen Siap (<span id="paBadgeReady">0</span>)
+                        </button>
+                        <button type="button" class="ant-btn ant-btn-sm" id="btnPaTabDeficit" onclick="switchPaTab('deficit')" style="display:none; font-weight:600; border-bottom-left-radius:0; border-bottom-right-radius:0; border-bottom:none;">
+                            <i class="fa-solid fa-shield-halved" style="color:#722ed1;"></i> Penyeimbang Stok Auto Balancing (<span id="paBadgeDeficit">0</span>)
+                        </button>
+                        <button type="button" class="ant-btn ant-btn-sm" id="btnPaTabSkipped" onclick="switchPaTab('skipped')" style="font-weight:600; border-bottom-left-radius:0; border-bottom-right-radius:0; border-bottom:none;">
+                            <i class="fa-solid fa-triangle-exclamation" style="color:#fa8c16;"></i> Dilewati (<span id="paBadgeSkipped">0</span>)
+                        </button>
+                    </div>
+
+                    <!-- Tab 1: Dokumen Siap Diposting -->
+                    <div id="paPaneReady" style="display:block;">
+                        <div style="max-height:260px; overflow-y:auto; border:1px solid var(--border-color); border-radius:3px;">
+                            <table class="ant-table" style="width:100%; font-size:9.5px; border-collapse:collapse;">
+                                <thead style="position:sticky; top:0; background:var(--bg-base); z-index:2;">
+                                    <tr>
+                                        <th style="padding:4px 6px; width:30px; text-align:center;">#</th>
+                                        <th style="padding:4px 6px;">Nomor AJU</th>
+                                        <th style="padding:4px 6px; width:70px; text-align:center;">Jenis BC</th>
+                                        <th style="padding:4px 6px;">No. Daftar</th>
+                                        <th style="padding:4px 6px;">Tgl. Daftar</th>
+                                        <th style="padding:4px 6px;">Pemasok / Pengirim / Penerima</th>
+                                        <th style="padding:4px 6px; text-align:right;">Jml Barang</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="paTableReadyBody">
+                                    <tr><td colspan="7" style="text-align:center; padding:10px;">Tidak ada data.</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <!-- Tab 2: Detail Auto Balancing Penyeimbang Stok -->
+                    <div id="paPaneDeficit" style="display:none;">
+                        <div style="max-height:260px; overflow-y:auto; border:1px solid var(--border-color); border-radius:3px;">
+                            <table class="ant-table" style="width:100%; font-size:9.5px; border-collapse:collapse;">
+                                <thead style="position:sticky; top:0; background:var(--bg-base); z-index:2;">
+                                    <tr>
+                                        <th style="padding:4px 6px; width:30px; text-align:center;">#</th>
+                                        <th style="padding:4px 6px;">Kode Barang</th>
+                                        <th style="padding:4px 6px;">Uraian Barang</th>
+                                        <th style="padding:4px 6px; width:65px;">Satuan</th>
+                                        <th style="padding:4px 6px; text-align:right;">Stok Saat Ini</th>
+                                        <th style="padding:4px 6px; text-align:right;">Qty Keluar</th>
+                                        <th style="padding:4px 6px; text-align:right; color:#722ed1; font-weight:700;">Defisit (Di-Balance)</th>
+                                        <th style="padding:4px 6px;">Ref. Dokumen AJU</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="paTableDeficitBody">
+                                    <tr><td colspan="8" style="text-align:center; padding:10px;">Tidak ada defisit stok.</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <!-- Tab 3: Dokumen Dilewati / Belum Lengkap -->
+                    <div id="paPaneSkipped" style="display:none;">
+                        <div style="max-height:260px; overflow-y:auto; border:1px solid var(--border-color); border-radius:3px;">
+                            <table class="ant-table" style="width:100%; font-size:9.5px; border-collapse:collapse;">
+                                <thead style="position:sticky; top:0; background:var(--bg-base); z-index:2;">
+                                    <tr>
+                                        <th style="padding:4px 6px; width:30px; text-align:center;">#</th>
+                                        <th style="padding:4px 6px;">Nomor AJU</th>
+                                        <th style="padding:4px 6px; width:70px; text-align:center;">Jenis BC</th>
+                                        <th style="padding:4px 6px;">Pemasok / Penerima</th>
+                                        <th style="padding:4px 6px; color:#d46b08; font-weight:600;">Keterangan / Alasan Dilewati</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="paTableSkippedBody">
+                                    <tr><td colspan="5" style="text-align:center; padding:10px;">Tidak ada dokumen dilewati.</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <!-- Auto Balancing Toggle for Outbound -->
+                    <div id="paOptionArea" style="margin-top:10px; display:none;">
+                        <label style="display:inline-flex; align-items:center; gap:6px; font-size:10px; cursor:pointer; font-weight:600; color:var(--text-main);">
+                            <input type="checkbox" id="chkPaAutoBalance" checked style="cursor:pointer;">
+                            <span>Aktifkan <strong>Auto Balancing Penyeimbang Stok</strong> (Otomatis buat bukti penerimaan penyeimbang <code>bc_issue_hdr AB='A'</code> jika ada defisit)</span>
+                        </label>
+                    </div>
+                </div>
+            </div>
+
+            <div class="modal-footer" style="background:var(--bg-base); border-top:1px solid var(--border-color); padding:10px 16px; display:flex; justify-content:space-between; align-items:center;">
+                <div style="font-size:9.5px; color:var(--text-muted);">
+                    <i class="fa-solid fa-circle-info"></i> Seluruh data transaksi yang diposting akan langsung tersinkron ke Laporan IT Inventory CEISA 4.0.
+                </div>
+                <div style="display:flex; gap:8px;">
+                    <button type="button" class="ant-btn" onclick="closeModal('modalPostingAll')" style="min-width:70px;">Batal</button>
+                    <button type="button" class="ant-btn ant-btn-primary" id="btnPaExecute" onclick="confirmExecPostAll()" style="font-weight:700; min-width:140px;">
+                        <i class="fa-solid fa-play" style="margin-right:4px;"></i> Eksekusi Posting
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- MODAL: VALIDASI LOKASI PLANT DOKUMEN (MULTI-TENANT) -->
+    <div class="modal-overlay" id="modalValidasiPlant" style="z-index: 1060; display:none;">
+        <div class="modal" style="max-width: 1000px; width: 95%; max-height: 90vh; display: flex; flex-direction: column; box-shadow: 0 10px 30px rgba(0,0,0,0.3); border-radius: 6px; background: var(--bg-card);">
+            <div class="modal-header" style="background:var(--bg-base); border-bottom:1px solid var(--border-color); padding:10px 16px; display:flex; justify-content:space-between; align-items:center;">
+                <h3 style="font-size:12.5px; font-weight:700; color:var(--text-main); display:flex; align-items:center; gap:8px; margin:0;">
+                    <i class="fa-solid fa-building-circle-check" style="color:#d4380d;"></i> Validasi &amp; Rekonsiliasi Lokasi Dokumen (Multi-Plant PT FRAMAS INDONESIA)
+                </h3>
+                <button type="button" class="ant-btn ant-btn-sm" onclick="closeModal('modalValidasiPlant')">&times;</button>
+            </div>
+            
+            <div class="modal-body" style="padding:14px 16px; overflow-y:auto; flex:1; display:flex; flex-direction:column; gap:12px;">
+                <!-- Filter Bar Dalam Modal -->
+                <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; background:var(--bg-base); padding:10px 14px; border-radius:4px; border:1px solid var(--border-color);">
+                    <div style="display:flex; align-items:center; gap:6px;">
+                        <label style="font-size:11px; font-weight:600; color:var(--text-muted); margin:0;">Plant Dokumen:</label>
+                        <select id="vpFilterCmp" class="filter-control" style="width:140px; font-size:11px;" onchange="loadValidasiPlantData()">
+                            <option value="">Semua Plant</option>
+                            <option value="FRM-1">FRM-1 (Kenari MM2100)</option>
+                            <option value="FRM-2">FRM-2 (Delta Silicon 5)</option>
+                            <option value="FRM-3">FRM-3 (Delta Silicon 6)</option>
+                            <option value="PDPLB">PDPLB (PLB MM2100)</option>
+                        </select>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:6px;">
+                        <label style="font-size:11px; font-weight:600; color:var(--text-muted); margin:0;">Periode:</label>
+                        <input type="month" id="vpFilterPeriode" class="filter-control" style="width:130px; font-size:11px;" onchange="loadValidasiPlantData()">
+                        <button type="button" class="ant-btn ant-btn-sm" onclick="document.getElementById('vpFilterPeriode').value=''; loadValidasiPlantData();" title="Semua Periode">Semua</button>
+                    </div>
+                    <button type="button" class="ant-btn ant-btn-primary ant-btn-sm" onclick="loadValidasiPlantData()" style="font-weight:600;">
+                        <i class="fa-solid fa-magnifying-glass"></i> Scan Ulang
+                    </button>
+                </div>
+
+                <!-- KPI Summary Cards -->
+                <div style="display:grid; grid-template-columns: repeat(3, 1fr); gap:10px;">
+                    <div style="background:var(--bg-base); border:1px solid var(--border-color); border-radius:4px; padding:8px 12px; text-align:center;">
+                        <div style="font-size:9.5px; color:var(--text-muted); font-weight:600; text-transform:uppercase;">Total Discan</div>
+                        <div id="vpKpiTotal" style="font-size:18px; font-weight:800; color:var(--text-main); margin-top:2px;">-</div>
+                    </div>
+                    <div style="background:rgba(255,77,79,0.08); border:1px solid #ffa39e; border-radius:4px; padding:8px 12px; text-align:center;">
+                        <div style="font-size:9.5px; color:#cf1322; font-weight:600; text-transform:uppercase;">Salah Lokasi</div>
+                        <div id="vpKpiMismatch" style="font-size:18px; font-weight:800; color:#cf1322; margin-top:2px;">0</div>
+                    </div>
+                    <div style="background:rgba(82,196,26,0.08); border:1px solid #b7eb8f; border-radius:4px; padding:8px 12px; text-align:center;">
+                        <div style="font-size:9.5px; color:#389e0d; font-weight:600; text-transform:uppercase;">Sesuai / Valid</div>
+                        <div id="vpKpiValid" style="font-size:18px; font-weight:800; color:#52c41a; margin-top:2px;">-</div>
+                    </div>
+                </div>
+
+                <!-- Alert Information -->
+                <div style="background:#fffbe6; border:1px solid #ffe58f; border-radius:4px; padding:8px 12px; font-size:10.5px; color:#d46b08; line-height:1.5;">
+                    <i class="fa-solid fa-circle-exclamation" style="margin-right:4px;"></i> 
+                    Dokumen salah lokasi terjadi ketika data teralokasikan ke plant yang salah (misal dokumen Plant 3 masuk ke Plant 1). 
+                    Sistem mendeteksi berdasarkan pola Nomor AJU (<code>FRM01</code>, <code>FRM02</code>, <code>FRM03</code>, <code>PDPLB</code>) serta alamat dan ijin TPB di entitas.
+                </div>
+
+                <!-- Table List Mismatches -->
+                <div style="flex:1; border:1px solid var(--border-color); border-radius:4px; overflow:auto; max-height:400px; background:var(--bg-card);">
+                    <table class="ant-table" style="width:100%; font-size:11px; border-collapse:collapse;">
+                        <thead>
+                            <tr style="background:var(--bg-header); position:sticky; top:0; z-index:2;">
+                                <th style="width:35px; text-align:center;">#</th>
+                                <th style="width:55px; text-align:center;">BC</th>
+                                <th style="width:210px;">Nomor AJU</th>
+                                <th style="width:90px; text-align:center;">No Daftar</th>
+                                <th style="width:85px; text-align:center;">Tgl Daftar</th>
+                                <th style="width:75px; text-align:center;">Saat Ini</th>
+                                <th style="width:85px; text-align:center;">Seharusnya</th>
+                                <th>Alasan / Indikator</th>
+                                <th style="width:65px; text-align:center;">Status</th>
+                                <th style="width:90px; text-align:center;">Aksi</th>
+                            </tr>
+                        </thead>
+                        <tbody id="vpTableBody">
+                            <tr>
+                                <td colspan="10" style="text-align:center; padding:30px; color:var(--text-muted);">
+                                    <i class="fa-solid fa-spinner fa-spin" style="margin-right:6px;"></i> Memindai database...
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div class="modal-footer" style="background:var(--bg-base); border-top:1px solid var(--border-color); padding:10px 16px; display:flex; justify-content:space-between; align-items:center;">
+                <div style="font-size:10px; color:var(--text-muted);">
+                    <i class="fa-solid fa-database"></i> Memindahkan dokumen akan otomatis memperbarui seluruh tabel staging, posting CEISA, dan sinkronisasi IT Inventory (MySQL 8 &amp; MySQL 5).
+                </div>
+                <div style="display:flex; gap:8px;">
+                    <button type="button" class="ant-btn" onclick="openPlantReportFull()" style="font-weight:600; color:var(--primary); border-color:var(--primary);">
+                        <i class="fa-solid fa-arrow-up-right-from-square"></i> Buka Halaman Laporan Khusus
+                    </button>
+                    <button type="button" class="ant-btn" onclick="closeModal('modalValidasiPlant')">Tutup</button>
+                    <button type="button" class="ant-btn ant-btn-primary" id="btnVpFixAll" onclick="reassignAllMismatches()" style="background:#cf1322; border-color:#cf1322; font-weight:700;" disabled>
+                        <i class="fa-solid fa-bolt"></i> Revisi Semua Dokumen
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- CONTEXT MENU (DATAWINDOW STYLE) -->
     <div id="rowContextMenu" class="context-menu">
         <div class="context-menu-item" onclick="contextAction('edit')" style="display:flex; justify-content:space-between; align-items:center;">
@@ -3409,6 +4358,9 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
         <div class="context-menu-item" onclick="contextAction('post_it')"><i class="fa-solid fa-box-archive" style="color:#faad14; width:16px;"></i> Posting IT Inventory</div>
         <div class="context-menu-item" onclick="contextAction('unpost_it')"><i class="fa-solid fa-rotate-left" style="color:#ff7a45; width:16px;"></i> Unposting IT Inventory</div>
         <div class="context-menu-divider"></div>
+        <div class="context-menu-item" onclick="openPostingAllModal('inbound')"><i class="fa-solid fa-cloud-arrow-down" style="color:#08979c; width:16px;"></i> Posting All Pemasukan</div>
+        <div class="context-menu-item" onclick="openPostingAllModal('outbound')"><i class="fa-solid fa-scale-balanced" style="color:#722ed1; width:16px;"></i> Posting All Pengeluaran (Auto Balancing)</div>
+        <div class="context-menu-divider"></div>
         <div class="context-menu-item" id="ctxItemCetakDokumen" onclick="contextAction('cetak_dokumen')" style="display:none; justify-content:space-between; align-items:center;">
             <span><i class="fa-solid fa-file-lines" style="color:#1890ff; width:16px;"></i> Cetak Dokumen</span>
             <kbd class="context-kbd">F4</kbd>
@@ -3417,6 +4369,9 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
         <div class="context-menu-item" onclick="contextAction('download_excel')"><i class="fa-solid fa-file-excel" style="color:#107c41; width:16px;"></i> Unduh Excel</div>
         <div class="context-menu-item" onclick="contextAction('copy_aju')"><i class="fa-solid fa-copy" style="color:#13c2c2; width:16px;"></i> Copy AJU</div>
         <div class="context-menu-item" onclick="contextAction('rename_aju')"><i class="fa-solid fa-i-cursor" style="color:#fa8c16; width:16px;"></i> Rename AJU</div>
+        <div class="context-menu-divider"></div>
+        <div class="context-menu-item" id="ctxRevisiLokasi" onclick="contextAction('revisi_lokasi')" style="display:none; color:#d4380d; font-weight:600;"><i class="fa-solid fa-building-circle-check" style="color:#d4380d; width:16px;"></i> <span id="ctxRevisiLokasiText">Revisi Lokasi Plant</span></div>
+        <div class="context-menu-item" onclick="contextAction('pindah_plant')"><i class="fa-solid fa-arrows-split-up-and-left" style="color:#722ed1; width:16px;"></i> Pindahkan ke Plant Lain...</div>
     </div>
 
     <script>
@@ -3443,6 +4398,7 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
         }
         const isAdmin = <?= $isAdmin ? 'true' : 'false' ?>;
         const initialSessionCmpId = '<?= htmlspecialchars($sessionCmpId ?? '') ?>';
+        const sessionCmpId = initialSessionCmpId;
         const companyIdUserMap = <?= json_encode(array_column($companies, 'id_user_ceisa', 'cmp_id')) ?>;
 
         function hasIdUserCeisa(cmpId, aju) {
@@ -4070,7 +5026,11 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
 
                 // Kolom nomor (#)
                 const numCell = `<td class="${numCellClass}" style="text-align:center;">${idx + 1}</td>`;
-                const ajuCell = `<td class="${ajuCellClass}" style="font-weight:600;">${escapeHtml(row.nomor_aju)}</td>`;
+                let mismatchTag = '';
+                if (row.is_mismatch == 1) {
+                    mismatchTag = ` <span class="ant-tag ant-tag-red" style="font-size:10px; padding:0 4px; cursor:pointer;" title="Salah Lokasi! Seharusnya ${escapeHtml(row.target_cmp)} (${escapeHtml(row.mismatch_reason || '')}). Klik untuk perbaiki" onclick="event.stopPropagation(); quickReassignPlant('${escapeHtml(row.nomor_aju)}', '${escapeHtml(row.target_cmp)}')">⚠️ ${escapeHtml(row.target_cmp)}</span>`;
+                }
+                const ajuCell = `<td class="${ajuCellClass}" style="font-weight:600;">${escapeHtml(row.nomor_aju)}${mismatchTag}</td>`;
 
                 // SPPB Cell Value (HANYA menampilkan nomor SPPB)
                 const sppbVal = (row.sppb && String(row.sppb).trim() !== '' && String(row.sppb).trim() !== '-') 
@@ -4133,6 +5093,17 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
             });
 
             document.getElementById('kpiTotal').innerText = rawHeaderData.length;
+            let cntMismatches = 0;
+            rawHeaderData.forEach(r => { if (r.is_mismatch == 1) cntMismatches++; });
+            const badgePlant = document.getElementById('badgePlantMismatch');
+            if (badgePlant) {
+                if (cntMismatches > 0) {
+                    badgePlant.style.display = 'inline-block';
+                    badgePlant.innerText = cntMismatches;
+                } else {
+                    badgePlant.style.display = 'none';
+                }
+            }
             document.getElementById('kpiUnposted').innerText = cntUnposted;
             document.getElementById('kpiPosted').innerText = cntPosted;
 
@@ -4653,6 +5624,16 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
 
                 ctxCetak.style.display = isSubmitted ? 'flex' : 'none';
             }
+            const ctxRevisi = document.getElementById('ctxRevisiLokasi');
+            const ctxRevisiText = document.getElementById('ctxRevisiLokasiText');
+            if (ctxRevisi) {
+                if (row && row.is_mismatch == 1) {
+                    ctxRevisi.style.display = 'flex';
+                    ctxRevisiText.innerText = `Revisi Lokasi ke ${row.target_cmp}`;
+                } else {
+                    ctxRevisi.style.display = 'none';
+                }
+            }
 
             const menu = document.getElementById('rowContextMenu');
             if (!menu) return;
@@ -4700,6 +5681,18 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
             const targetAju = contextTargetAju || activeAju;
             if (!targetAju) {
                 showWarning('Silakan pilih salah satu dokumen terlebih dahulu.');
+                return;
+            }
+            const row = rawHeaderData.find(r => r.nomor_aju === targetAju);
+            if (action === 'revisi_lokasi') {
+                if (row && row.target_cmp) {
+                    executeReassignPlant(targetAju, row.target_cmp);
+                } else {
+                    showWarning('Dokumen ini tidak memiliki rekomendasi revisi lokasi.');
+                }
+                return;
+            } else if (action === 'pindah_plant') {
+                openPindahPlantPrompt(targetAju);
                 return;
             }
 
@@ -6233,6 +7226,459 @@ if ($themeParam !== 'dark' && $themeParam !== 'light') $themeParam = 'light';
             }
             loadList();
         };
-    </script>
+    
+        // =========================================================================
+        // POSTING ALL DOKUMEN & AUTO BALANCING STOK
+        // =========================================================================
+        function getBcBadgeClass(bc) { return ''; }
+        let currentPaDirection = 'inbound';
+        let currentPaData = null;
+
+        async function openPostingAllModal(direction = 'inbound') {
+            closeRowContextMenu();
+            currentPaDirection = direction;
+            const modal = document.getElementById('modalPostingAll');
+            const title = document.getElementById('paModalTitle');
+            const loading = document.getElementById('paLoadingArea');
+            const content = document.getElementById('paContentArea');
+            const btnExec = document.getElementById('btnPaExecute');
+            const optArea = document.getElementById('paOptionArea');
+            const boxDeficit = document.getElementById('paKpiBoxDeficit');
+            const tabDeficit = document.getElementById('btnPaTabDeficit');
+
+            modal.style.display = 'flex';
+            loading.style.display = 'block';
+            content.style.display = 'none';
+            btnExec.disabled = true;
+
+            if (direction === 'inbound') {
+                title.innerHTML = '<i class="fa-solid fa-cloud-arrow-down" style="color:#08979c;"></i> Posting All Dokumen Pemasukan ke IT Inventory (1A)';
+                btnExec.className = 'ant-btn';
+                btnExec.style.background = '#08979c';
+                btnExec.style.borderColor = '#08979c';
+                btnExec.style.color = '#fff';
+                btnExec.innerHTML = '<i class="fa-solid fa-cloud-arrow-down" style="margin-right:4px;"></i> Jalankan Posting All Pemasukan';
+                optArea.style.display = 'none';
+                boxDeficit.style.display = 'none';
+                tabDeficit.style.display = 'none';
+            } else {
+                title.innerHTML = '<i class="fa-solid fa-scale-balanced" style="color:#722ed1;"></i> Posting All Dokumen Pengeluaran (Auto Balancing Stok)';
+                btnExec.className = 'ant-btn';
+                btnExec.style.background = '#722ed1';
+                btnExec.style.borderColor = '#722ed1';
+                btnExec.style.color = '#fff';
+                btnExec.innerHTML = '<i class="fa-solid fa-scale-balanced" style="margin-right:4px;"></i> Jalankan Posting All Pengeluaran';
+                optArea.style.display = 'block';
+                boxDeficit.style.display = 'block';
+                tabDeficit.style.display = 'inline-flex';
+            }
+
+            switchPaTab('ready');
+
+            try {
+                const formData = new FormData();
+                formData.append('action', 'preview_post_all');
+                formData.append('direction', direction);
+                const curCmp = document.getElementById('filterCmp')?.value || initialSessionCmpId || '';
+                formData.append('cmp_id', curCmp);
+
+                const res = await fetch('transfer.php', { method: 'POST', body: formData });
+                const json = await res.json();
+
+                if (json.status !== 'OK') {
+                    showError(json.message || 'Gagal memindai dokumen', 'Error Scan');
+                    closeModal('modalPostingAll');
+                    return;
+                }
+
+                currentPaData = json;
+                renderPaPreview(json);
+
+                loading.style.display = 'none';
+                content.style.display = 'block';
+                btnExec.disabled = (json.total_ready === 0);
+            } catch (err) {
+                showError(err.message, 'Network Error');
+                closeModal('modalPostingAll');
+            }
+        }
+
+        function renderPaPreview(data) {
+            document.getElementById('paKpiTotal').textContent = Number(data.total_found || 0).toLocaleString('id-ID');
+            document.getElementById('paKpiReady').textContent = Number(data.total_ready || 0).toLocaleString('id-ID');
+            document.getElementById('paKpiSkipped').textContent = Number(data.total_skipped || 0).toLocaleString('id-ID');
+            document.getElementById('paBadgeReady').textContent = data.total_ready || 0;
+            document.getElementById('paBadgeSkipped').textContent = data.total_skipped || 0;
+
+            const alertText = document.getElementById('paAlertText');
+            if (data.direction === 'inbound') {
+                alertText.innerHTML = `<strong>💡 Ketentuan Pemasukan:</strong> Ditemukan <strong>${data.total_ready} dokumen</strong> yang siap diposting ke IT Inventory (Laporan 1A - Pemasukan / <code>bc_1ab2 AB='A'</code>). Dokumen yang belum memiliki nomor atau tanggal daftar (${data.total_skipped} dok) akan dilewati secara aman.`;
+            } else {
+                const defCnt = data.total_balanced_items || 0;
+                document.getElementById('paKpiDeficit').textContent = Number(defCnt).toLocaleString('id-ID');
+                document.getElementById('paBadgeDeficit').textContent = defCnt;
+
+                if (defCnt > 0) {
+                    alertText.innerHTML = `<strong>🛡️ Proteksi Auto Balancing Aktif:</strong> Ditemukan <strong>${defCnt} item barang</strong> dengan defisit stok. Sistem akan <strong>otomatis menerbitkan Bukti Penerimaan Penyeimbang (<code>bc_issue_hdr AB='A'</code>)</strong> pada tanggal pendaftaran dokumen terkait sehingga stok IT Inventory <strong>dijamin aman dan TIDAK AKAN MINUS</strong>.`;
+                } else {
+                    alertText.innerHTML = `<strong>✅ Stok Mencukupi:</strong> Seluruh item pada <strong>${data.total_ready} dokumen</strong> pengeluaran memiliki stok yang mencukupi di IT Inventory.`;
+                }
+            }
+
+            // Render Table Ready
+            const tbodyReady = document.getElementById('paTableReadyBody');
+            const readyList = data.ready_preview || [];
+            if (readyList.length === 0) {
+                tbodyReady.innerHTML = '<tr><td colspan="7" style="text-align:center; padding:12px; color:var(--text-muted);">Tidak ada dokumen yang siap diposting.</td></tr>';
+            } else {
+                tbodyReady.innerHTML = readyList.map((d, i) => `
+                    <tr>
+                        <td style="text-align:center; padding:3px 6px;">${i + 1}</td>
+                        <td style="font-weight:600; padding:3px 6px;"><code>${escapeHtml(d.nomor_aju)}</code></td>
+                        <td style="text-align:center; padding:3px 6px;"><span style="background:rgba(24,144,255,0.1); border:1px solid rgba(24,144,255,0.3); color:#1890ff; padding:1px 6px; border-radius:2px; font-weight:700; font-size:9.5px;">BC ${escapeHtml(d.kode_dokumen)}</span></td>
+                        <td style="padding:3px 6px;">${escapeHtml(d.nomor_daftar || '-')}</td>
+                        <td style="padding:3px 6px;">${escapeHtml(d.tanggal_daftar ? d.tanggal_daftar.substr(0,10) : '-')}</td>
+                        <td style="padding:3px 6px;">${escapeHtml(d.nama_entitas || '-')}</td>
+                        <td style="text-align:right; font-weight:600; padding:3px 6px;">${Number(d.jml_barang || 0).toLocaleString('id-ID')}</td>
+                    </tr>
+                `).join('') + ((data.total_ready > readyList.length) ? `<tr><td colspan="7" style="text-align:center; padding:6px; color:var(--text-muted); font-style:italic;">... dan ${data.total_ready - readyList.length} dokumen lainnya ...</td></tr>` : '');
+            }
+
+            // Render Table Deficit (Outbound only)
+            const tbodyDeficit = document.getElementById('paTableDeficitBody');
+            const defItems = data.deficit_preview || [];
+            if (defItems.length === 0) {
+                tbodyDeficit.innerHTML = '<tr><td colspan="8" style="text-align:center; padding:12px; color:var(--text-muted);">Tidak ada item defisit stok.</td></tr>';
+            } else {
+                tbodyDeficit.innerHTML = defItems.map((it, i) => `
+                    <tr>
+                        <td style="text-align:center; padding:3px 6px;">${i + 1}</td>
+                        <td style="font-weight:700; color:var(--primary); padding:3px 6px;"><code>${escapeHtml(it.kode_barang)}</code></td>
+                        <td style="padding:3px 6px;">${escapeHtml(it.uraian || '-')}</td>
+                        <td style="padding:3px 6px;">${escapeHtml(it.satuan || 'PCE')}</td>
+                        <td style="text-align:right; padding:3px 6px;">${Number(it.stok_awal || 0).toLocaleString('id-ID')}</td>
+                        <td style="text-align:right; padding:3px 6px; color:#ff4d4f; font-weight:600;">${Number(it.qty_keluar || 0).toLocaleString('id-ID')}</td>
+                        <td style="text-align:right; padding:3px 6px; color:#722ed1; font-weight:800;">+${Number(it.defisit || 0).toLocaleString('id-ID')}</td>
+                        <td style="padding:3px 6px;"><small><code>${escapeHtml(it.nomor_aju)}</code> (${it.tanggal})</small></td>
+                    </tr>
+                `).join('') + ((data.total_balanced_items > defItems.length) ? `<tr><td colspan="8" style="text-align:center; padding:6px; color:var(--text-muted); font-style:italic;">... dan ${data.total_balanced_items - defItems.length} item defisit lainnya ...</td></tr>` : '');
+            }
+
+            // Render Table Skipped
+            const tbodySkipped = document.getElementById('paTableSkippedBody');
+            const skippedList = data.skipped_preview || [];
+            if (skippedList.length === 0) {
+                tbodySkipped.innerHTML = '<tr><td colspan="5" style="text-align:center; padding:12px; color:var(--text-muted);">Tidak ada dokumen yang dilewati.</td></tr>';
+            } else {
+                tbodySkipped.innerHTML = skippedList.map((d, i) => `
+                    <tr>
+                        <td style="text-align:center; padding:3px 6px;">${i + 1}</td>
+                        <td style="font-weight:600; padding:3px 6px;"><code>${escapeHtml(d.nomor_aju)}</code></td>
+                        <td style="text-align:center; padding:3px 6px;"><span style="background:rgba(24,144,255,0.1); border:1px solid rgba(24,144,255,0.3); color:#1890ff; padding:1px 6px; border-radius:2px; font-weight:700; font-size:9.5px;">BC ${escapeHtml(d.kode_dokumen)}</span></td>
+                        <td style="padding:3px 6px;">${escapeHtml(d.nama_entitas || '-')}</td>
+                        <td style="color:#d46b08; font-weight:600; padding:3px 6px;">${escapeHtml(d.alasan_skip || 'Data pendaftaran belum lengkap')}</td>
+                    </tr>
+                `).join('') + ((data.total_skipped > skippedList.length) ? `<tr><td colspan="5" style="text-align:center; padding:6px; color:var(--text-muted); font-style:italic;">... dan ${data.total_skipped - skippedList.length} dokumen lainnya ...</td></tr>` : '');
+            }
+        }
+
+        function switchPaTab(tabName) {
+            const btnReady = document.getElementById('btnPaTabReady');
+            const btnDeficit = document.getElementById('btnPaTabDeficit');
+            const btnSkipped = document.getElementById('btnPaTabSkipped');
+            const paneReady = document.getElementById('paPaneReady');
+            const paneDeficit = document.getElementById('paPaneDeficit');
+            const paneSkipped = document.getElementById('paPaneSkipped');
+
+            btnReady.className = 'ant-btn ant-btn-sm' + (tabName === 'ready' ? ' ant-btn-primary' : '');
+            btnDeficit.className = 'ant-btn ant-btn-sm' + (tabName === 'deficit' ? ' ant-btn-primary' : '');
+            btnSkipped.className = 'ant-btn ant-btn-sm' + (tabName === 'skipped' ? ' ant-btn-primary' : '');
+
+            paneReady.style.display = (tabName === 'ready') ? 'block' : 'none';
+            paneDeficit.style.display = (tabName === 'deficit') ? 'block' : 'none';
+            paneSkipped.style.display = (tabName === 'skipped') ? 'block' : 'none';
+        }
+
+        async function confirmExecPostAll() {
+            if (!currentPaData || currentPaData.total_ready === 0) return;
+
+            const isOut = (currentPaDirection === 'outbound');
+            const autoBal = isOut && document.getElementById('chkPaAutoBalance').checked ? 1 : 0;
+            const dirLabel = isOut ? 'Pengeluaran (Outbound)' : 'Pemasukan (Inbound)';
+
+            let confirmText = `Anda akan memposting sebanyak <strong>${currentPaData.total_ready} Dokumen ${dirLabel}</strong> ke IT Inventory (<code>bc_1ab2</code>).`;
+            if (isOut && autoBal) {
+                confirmText += `<br><br><span style="color:#722ed1; font-weight:600;">🛡️ Proteksi Auto Balancing AKTIF:</span> Sistem akan otomatis membuat bukti penerimaan penyeimbang stok di tanggal yang sama jika ada item defisit agar stok tidak minus.`;
+            }
+
+            const ok = await showConfirm(
+                confirmText,
+                `Konfirmasi Posting All ${dirLabel}`,
+                'Ya, Eksekusi Sekarang',
+                'Batal',
+                'question'
+            );
+            if (!ok) return;
+
+            const loading = document.getElementById('paLoadingArea');
+            const content = document.getElementById('paContentArea');
+            const btnExec = document.getElementById('btnPaExecute');
+            const loadText = document.getElementById('paLoadingText');
+
+            loading.style.display = 'block';
+            content.style.display = 'none';
+            btnExec.disabled = true;
+            loadText.innerHTML = `Sedang memposting <strong>${currentPaData.total_ready} dokumen</strong> ke IT Inventory...<br><small style="color:#8c8c8c;">Mohon jangan menutup jendela ini.</small>`;
+
+            try {
+                const formData = new FormData();
+                formData.append('action', 'exec_post_all');
+                formData.append('direction', currentPaDirection);
+                const curCmp = document.getElementById('filterCmp')?.value || initialSessionCmpId || '';
+                formData.append('cmp_id', curCmp);
+                formData.append('auto_balance', autoBal);
+
+                const res = await fetch('transfer.php', { method: 'POST', body: formData });
+                const json = await res.json();
+
+                if (json.status === 'OK') {
+                    closeModal('modalPostingAll');
+                    await Swal.fire({
+                        title: 'Posting All Berhasil!',
+                        html: `
+                            <div style="font-size:11px; text-align:left; line-height:1.6;">
+                                <div style="color:#52c41a; font-weight:700; font-size:12px; margin-bottom:8px;">
+                                    ✅ ${json.success_count} Dokumen Berhasil Diposting ke IT Inventory
+                                </div>
+                                ${json.total_balanced_items > 0 ? `
+                                <div style="background:#f9f0ff; border:1px solid #d3adf7; border-radius:4px; padding:8px 10px; margin-bottom:8px; color:#722ed1;">
+                                    <strong>🛡️ Auto Balancing Dijalankan:</strong><br>
+                                    - Sebanyak <strong>${json.total_balanced_items} item barang</strong> diseimbangkan otomatis.<br>
+                                    - Diterbitkan <strong>${json.total_balanced_headers} bukti penerimaan penyeimbang (BAL)</strong>.<br>
+                                    - Stok IT Inventory 100% aman dan tidak minus.
+                                </div>` : ''}
+                                ${json.error_count > 0 ? `<div style="color:#ff4d4f;">⚠️ ${json.error_count} dokumen gagal.</div>` : ''}
+                            </div>
+                        `,
+                        icon: 'success',
+                        confirmButtonText: 'Tutup & Perbarui Data'
+                    });
+                    loadList();
+                } else {
+                    showError(json.message || 'Gagal mengeksekusi posting all', 'Error Posting All');
+                    loading.style.display = 'none';
+                    content.style.display = 'block';
+                    btnExec.disabled = false;
+                }
+            } catch (err) {
+                showError(err.message, 'Network Error');
+                loading.style.display = 'none';
+                content.style.display = 'block';
+                btnExec.disabled = false;
+            }
+        }
+    
+        // -------------------------------------------------------------
+        // VALIDASI & REKONSILIASI LOKASI PLANT DOKUMEN (MULTI-TENANT)
+        // -------------------------------------------------------------
+        let currentMismatchesList = [];
+
+        function openPlantReportFull() {
+            closeModal('modalValidasiPlant');
+            if (window.parent && typeof window.parent.switchMainTab === 'function') {
+                window.parent.switchMainTab('plant_validation_report');
+            } else {
+                window.open('plant_validation_report.php', '_blank');
+            }
+        }
+
+        function openValidasiPlantModal() {
+            const modal = document.getElementById("modalValidasiPlant");
+            if (!modal) return;
+            modal.style.display = "flex";
+            const mainCmp = document.getElementById("filterPerusahaan") ? document.getElementById("filterPerusahaan").value : "";
+            const mainPer = document.getElementById("filterPeriode") ? document.getElementById("filterPeriode").value : "";
+            if (mainCmp) document.getElementById("vpFilterCmp").value = mainCmp;
+            if (mainPer) document.getElementById("vpFilterPeriode").value = mainPer;
+            loadValidasiPlantData();
+        }
+
+        async function loadValidasiPlantData() {
+            const tbody = document.getElementById("vpTableBody");
+            const cmp = document.getElementById("vpFilterCmp").value;
+            const per = document.getElementById("vpFilterPeriode").value;
+            tbody.innerHTML = '<tr><td colspan="10" style="text-align:center; padding:30px; color:var(--text-muted);"><i class="fa-solid fa-spinner fa-spin" style="margin-right:6px;"></i> Memindai database...</td></tr>';
+            document.getElementById("btnVpFixAll").disabled = true;
+
+            try {
+                const url = `transfer.php?action=check_plant_mismatches&cmp_id=${encodeURIComponent(cmp)}&periode=${encodeURIComponent(per)}`;
+                const res = await fetch(url);
+                const json = await res.json();
+
+                if (json.status !== "OK") {
+                    tbody.innerHTML = `<tr><td colspan="10" style="text-align:center; padding:20px; color:#ff4d4f;">Gagal: ${json.message || "Terjadi kesalahan"}</td></tr>`;
+                    return;
+                }
+
+                currentMismatchesList = json.data || [];
+                document.getElementById("vpKpiMismatch").innerText = currentMismatchesList.length;
+                document.getElementById("vpKpiTotal").innerText = currentMismatchesList.length;
+
+                if (currentMismatchesList.length === 0) {
+                    tbody.innerHTML = '<tr><td colspan="10" style="text-align:center; padding:30px; color:#52c41a; font-weight:600;"><i class="fa-solid fa-circle-check" style="font-size:16px; margin-right:6px;"></i> Seluruh dokumen pabean sudah berada pada lokasi plant yang tepat. Tidak ditemukan dokumen salah lokasi.</td></tr>';
+                    document.getElementById("btnVpFixAll").disabled = true;
+                    return;
+                }
+
+                document.getElementById("btnVpFixAll").disabled = false;
+                document.getElementById("btnVpFixAll").innerHTML = `<i class="fa-solid fa-bolt"></i> Revisi Semua Dokumen (${currentMismatchesList.length})`;
+
+                let rowsHtml = "";
+                currentMismatchesList.forEach((m, idx) => {
+                    let statBadges = [];
+                    if (m.is_posted) statBadges.push('<span class="ant-tag ant-tag-blue" style="font-size:9.5px; padding:0 3px;">H2H</span>');
+                    if (m.in_it_inv) statBadges.push('<span class="ant-tag ant-tag-green" style="font-size:9.5px; padding:0 3px;">IT-Inv</span>');
+                    if (statBadges.length === 0) statBadges.push('<span class="ant-tag" style="font-size:9.5px; padding:0 3px; color:#999;">Draft</span>');
+
+                    rowsHtml += `
+                        <tr>
+                            <td style="text-align:center; color:var(--text-muted);">${idx + 1}</td>
+                            <td style="text-align:center;"><span class="ant-tag ant-tag-blue">BC ${escapeHtml(m.kode_dokumen)}</span></td>
+                            <td style="font-weight:600; font-family:monospace;">${escapeHtml(m.nomor_aju)}</td>
+                            <td style="text-align:center;">${escapeHtml(m.nomor_daftar)}</td>
+                            <td style="text-align:center;">${escapeHtml(m.tanggal_daftar)}</td>
+                            <td style="text-align:center;"><span class="ant-tag ant-tag-red" style="font-weight:700;">${escapeHtml(m.current_cmp)}</span></td>
+                            <td style="text-align:center;"><span class="ant-tag ant-tag-green" style="font-weight:700;">${escapeHtml(m.target_cmp)}</span></td>
+                            <td style="font-size:10.5px; color:var(--text-main);">${escapeHtml(m.reason)}</td>
+                            <td style="text-align:center;">${statBadges.join(' ')}</td>
+                            <td style="text-align:center;">
+                                <button type="button" class="ant-btn ant-btn-sm" style="font-size:10px; padding:2px 8px; color:#1890ff; border-color:#1890ff; font-weight:600;" onclick="executeReassignPlant('${escapeHtml(m.nomor_aju)}', '${escapeHtml(m.target_cmp)}')">
+                                    Revisi
+                                </button>
+                            </td>
+                        </tr>
+                    `;
+                });
+                tbody.innerHTML = rowsHtml;
+            } catch (err) {
+                tbody.innerHTML = `<tr><td colspan="10" style="text-align:center; padding:20px; color:#ff4d4f;">Network Error: ${err.message}</td></tr>`;
+            }
+        }
+
+        async function executeReassignPlant(nomor_aju, target_cmp) {
+            if (!confirm(`Revisi dokumen AJU ${nomor_aju} ke plant ${target_cmp}? Seluruh data staging, posting, dan IT Inventory akan disinkronkan.`)) {
+                return;
+            }
+            if (typeof showToast === "function") showToast("Memproses pemindahan plant...", "info", 1500);
+
+            try {
+                const formData = new FormData();
+                formData.append("nomor_aju", nomor_aju);
+                formData.append("target_cmp", target_cmp);
+
+                const res = await fetch("transfer.php?action=reassign_plant", {
+                    method: "POST",
+                    body: formData
+                });
+                const json = await res.json();
+
+                if (json.status) {
+                    if (typeof showToast === "function") showToast(`Dokumen berhasil dipindahkan ke ${target_cmp}!`, "success", 2500);
+                    loadValidasiPlantData();
+                    loadList();
+                } else {
+                    showError(json.message || "Gagal merevisi dokumen", "Gagal Revisi");
+                }
+            } catch (err) {
+                showError(err.message, "Network Error");
+            }
+        }
+
+        async function quickReassignPlant(nomor_aju, target_cmp) {
+            await executeReassignPlant(nomor_aju, target_cmp);
+        }
+
+        async function reassignAllMismatches() {
+            if (currentMismatchesList.length === 0) return;
+            const cnt = currentMismatchesList.length;
+            if (!confirm(`Apakah Anda yakin ingin memindahkan seluruh ${cnt} dokumen salah lokasi ke plant yang seharusnya secara otomatis?`)) {
+                return;
+            }
+
+            const btn = document.getElementById("btnVpFixAll");
+            btn.disabled = true;
+            btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Memproses Pemindahan...';
+
+            const cmp = document.getElementById("vpFilterCmp").value;
+            const per = document.getElementById("vpFilterPeriode").value;
+
+            try {
+                const formData = new FormData();
+                formData.append("cmp_id", cmp);
+                formData.append("periode", per);
+
+                const res = await fetch("transfer.php?action=reassign_all_mismatches", {
+                    method: "POST",
+                    body: formData
+                });
+                const json = await res.json();
+
+                if (json.status) {
+                    if (typeof Swal !== "undefined") {
+                        Swal.fire({
+                            icon: "success",
+                            title: "Revisi Berhasil!",
+                            text: json.message
+                        });
+                    } else {
+                        alert(json.message);
+                    }
+                    loadValidasiPlantData();
+                    loadList();
+                } else {
+                    showError(json.message || "Gagal memproses batch reassign", "Gagal");
+                }
+            } catch (err) {
+                showError(err.message, "Network Error");
+            } finally {
+                btn.disabled = false;
+                btn.innerHTML = `<i class="fa-solid fa-bolt"></i> Revisi Semua Dokumen (${currentMismatchesList.length})`;
+            }
+        }
+
+        async function openPindahPlantPrompt(nomor_aju) {
+            const plants = {
+                "FRM-1": "FRM-1 (Plant 1 Kenari MM2100)",
+                "FRM-2": "FRM-2 (Plant 2 Kenari Delta Silicon 5)",
+                "FRM-3": "FRM-3 (Plant 3 Ramin Delta Silicon 6)",
+                "PDPLB": "PDPLB (PLB MM2100 Blok O)"
+            };
+            if (typeof Swal !== "undefined") {
+                const { value: targetPlant } = await Swal.fire({
+                    title: "Pindahkan Dokumen ke Plant Lain",
+                    html: `<div style="font-size:12px; margin-bottom:10px; text-align:left;">Pilih plant tujuan untuk AJU: <b>${escapeHtml(nomor_aju)}</b></div>`,
+                    input: "select",
+                    inputOptions: plants,
+                    inputPlaceholder: "-- Pilih Plant Tujuan --",
+                    showCancelButton: true,
+                    confirmButtonText: "Pindahkan",
+                    cancelButtonText: "Batal",
+                    inputValidator: (value) => {
+                        if (!value) return "Anda harus memilih plant tujuan!";
+                    }
+                });
+
+                if (targetPlant) {
+                    executeReassignPlant(nomor_aju, targetPlant);
+                }
+            } else {
+                const targetPlant = prompt("Ketik kode plant tujuan (FRM-1, FRM-2, FRM-3, PDPLB):", "FRM-1");
+                if (targetPlant && plants[targetPlant]) {
+                    executeReassignPlant(nomor_aju, targetPlant);
+                }
+            }
+        }
+
+</script>
 </body>
 </html>

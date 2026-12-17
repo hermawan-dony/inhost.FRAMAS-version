@@ -1,4 +1,4 @@
-﻿<?php
+<?php
 /**
  * CEISA 4.0 - Warehouse: Delivery (warehouse_delivery.php)
  * Modul Pengeluaran Barang Aktual Fisik Gudang & Posting ke IT Inventory (Laporan 1B - Pengeluaran).
@@ -366,7 +366,7 @@ if ($action === 'confirm_post') {
 
             // Ambil klasifikasi material
             $escKode = $koneksi->real_escape_string($b['kode_barang']);
-            $klas = $koneksi->query("SELECT KLAS FROM bc_material WHERE KODE_BARANG = '$escKode' AND (cmp_id = '$docCmp' OR cmp_id = '') LIMIT 1")->fetch_assoc()['KLAS'] ?? ($b['tipe'] ?: 'Barang Jadi');
+            require_once __DIR__ . '/includes/klas_guard_helper.php'; $rawMatKlas = $koneksi->query("SELECT KLAS FROM bc_material WHERE KODE_BARANG = '$escKode' AND (cmp_id = '$docCmp' OR cmp_id = '') ORDER BY (cmp_id = '$docCmp') DESC LIMIT 1")->fetch_assoc()['KLAS'] ?? ($b['tipe'] ?? ''); $klas = resolveSafeKlasFor1ab2($koneksi, (string)$b['kode_barang'], (string)$docCmp, (string)($b['uraian'] ?? ''), (string)($b['pos_tarif'] ?? ($b['hs'] ?? '')), (string)($b['kode_satuan'] ?? ''), 'B', (string)($h['kode_dokumen'] ?? ''), (string)$customer, (string)$rawMatKlas);
 
             $hs = $b['pos_tarif'] ?: ($b['hs'] ?? '');
             $satuan = $b['kode_satuan'] ?: 'PCE';

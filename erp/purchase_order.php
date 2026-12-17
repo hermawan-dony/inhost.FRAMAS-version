@@ -2434,8 +2434,7 @@ if (empty($activeCmpName) || $activeCmpName === 'TPB ERP Enterprise') {
             <div class="fld-row">
                 <label>Klasifikasi:</label>
                 <select id="qregKlas">
-                    <option value="Raw Materials">Raw Materials (Bahan Baku / Penolong)</option>
-                    <option value="Consumables">Consumables (Barang Habis Pakai / Pelumas / ATK)</option>
+                    <option value="Raw Materials">Raw Materials (Bahan Baku / Bahan Penolong / Pelumas / ATK)</option>
                     <option value="Capital Goods">Capital Goods (Mesin, Peralatan, Sparepart)</option>
                     <option value="Work In Progress">Work In Progress (WIP - Barang Setengah Jadi)</option>
                     <option value="Finished Goods">Finished Goods (Barang Jadi)</option>

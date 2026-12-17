@@ -53,7 +53,7 @@ ensureDepreciationTables($koneksi, $escCmp);
 // Helper where clause for Fixed Assets (bc_material)
 function getFaWhereClause($sessionCmpId, $escCmp) {
     $cmp = !empty($sessionCmpId) ? "(a.cmp_id = '$escCmp' OR a.cmp_id = '' OR a.cmp_id IS NULL)" : "1=1";
-    return "$cmp AND (IFNULL(a.UNIT_ASET, 0) > 0 OR a.KLAS IN (SELECT tipe FROM bc_tipe WHERE grp IN ('CG', 'FA')) OR a.KLAS IN ('Factory Equipment', 'Machine', 'Office Equipments', 'Part Machine', 'Vehicles', 'Buildings', 'Land', 'Tools', 'Mold', 'Capital Goods'))";
+    return "$cmp AND (IFNULL(a.UNIT_ASET, 0) > 0 OR a.KLAS IN (SELECT tipe FROM bc_tipe WHERE grp IN ('CG', 'FA')) OR a.KLAS IN ('Factory Equipment', 'Machine', 'Office Equipments', 'Sparepart', 'Part Machine', 'Vehicles', 'Buildings', 'Land', 'Tools', 'Mold', 'Capital Goods'))";
 }
 
 // =========================================================================

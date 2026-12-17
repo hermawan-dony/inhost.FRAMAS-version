@@ -28,7 +28,9 @@ html, body, table, input, select, textarea, button, .ant-container, .ant-card, .
 /* 1. TABLE BASE & TYPOGRAPHY */
 table.ant-grid-table,
 .ant-grid-wrapper table {
-    width: 100%;
+    width: max-content;
+    min-width: 100%;
+    table-layout: fixed;
     border-collapse: separate;
     border-spacing: 0;
     font-family: var(--ant-grid-font) !important;
@@ -59,6 +61,7 @@ table.ant-grid-table th,
     border-right: 1px solid var(--border-table, var(--border-color, #e8e8e8));
     white-space: nowrap;
     user-select: none;
+    box-sizing: border-box !important;
     transition: background 0.15s, color 0.15s;
 }
 
@@ -92,8 +95,8 @@ th.sort-desc .ant-grid-sort-icon {
 .ant-grid-resizer {
     position: absolute;
     top: 0;
-    right: 0;
-    width: var(--ant-grid-resizer-w);
+    right: -3px;
+    width: 7px;
     height: 100%;
     cursor: col-resize !important;
     user-select: none;
@@ -116,6 +119,7 @@ table.ant-grid-table td,
     white-space: nowrap;
     color: var(--text-main, #262626);
     vertical-align: middle;
+    box-sizing: border-box !important;
 }
 
 table.ant-grid-table tbody tr:hover td,
@@ -126,6 +130,18 @@ table.ant-grid-table tbody tr:hover td,
 table.ant-grid-table tbody tr.ant-grid-row-selected td,
 .ant-grid-wrapper table tbody tr.ant-grid-row-selected td {
     background-color: var(--row-selected, #e6f7ff) !important;
+}
+
+/* 4B. URAIAN BARANG WRAPPING & CELL CONTROL */
+.col-uraian,
+table.ant-table td.col-uraian,
+table.ant-grid-table td.col-uraian,
+.ant-grid-wrapper table td.col-uraian,
+td.col-uraian {
+    white-space: normal !important;
+    word-break: break-word !important;
+    line-height: 1.35 !important;
+    max-width: 320px;
 }
 
 /* 5. RIGHT-CLICK CONTEXT MENU */

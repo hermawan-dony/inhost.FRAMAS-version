@@ -158,7 +158,7 @@ $TenantTablesPrefer = @(
     "bc_ceisa_odoo_header","bc_ceisa_hs_map","bc_ceisa_get_data_xls","bc_ceisa_get_barang_xls",
     "bc_ceisa_get_dokumen_xls","bc_ceisa_get_entitas_xls","bc_ceisa_get_kemasan_xls",
     "bc_1ab2","bc_1ab","bc_1ab2_revisi","bc_1c","bc_1d",
-    "bc_barang","bc_bom","bc_do_dtl","bc_issue_aju","bc_issue_dtl","bc_issue_hdr","bc_issue_hdr2","bc_issue2","bc_issue_dept_req_hdr","bc_issue_dept_req_dtl",
+    "bc_barang","bc_bom","bc_do_dtl","bc_issue_aju","bc_issue_dtl","bc_issue_hdr","bc_issue_hdr2","bc_issue2","bc_issue_dept_req_hdr","bc_issue_dept_req_dtl","bc_ref_urut","bc_wo_hdr","bc_wo_dtl",
     "bc_material_approval","bc_pi_dtl","bc_po_dtl","bc_si_aju_ceisa","bc_si_dtl","bc_so","bc_so0","bc_wh_trn","tpb_respon","bc_ppkek_masuk_detail","bc_ppkek_masuk_header","bc_ppkek_masuk_kontainer",
     "bc_kek_setting"
 )
@@ -639,17 +639,19 @@ CREATE TABLE IF NOT EXISTS framasbc.bc_tipe (
   idx INT DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+DELETE FROM framasbc.bc_tipe WHERE tipe IN ('Product Sample', 'Product Samples') OR grp = 'PS';
+
 INSERT INTO framasbc.bc_tipe (tipe, r, g, b, grp, idx)
-SELECT 'Finished Goods', 0, 0, 255, 'FG', 2 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM framasbc.bc_tipe WHERE grp='FG')
-UNION ALL SELECT 'Raw Materials', 0, 255, 0, 'RM', 1 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM framasbc.bc_tipe WHERE grp='RM')
-UNION ALL SELECT 'Work In Progress', 100, 0, 0, 'WI', 3 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM framasbc.bc_tipe WHERE grp='WI')
-UNION ALL SELECT 'Product Sample', 100, 100, 0, 'PS', 4 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM framasbc.bc_tipe WHERE grp='PS')
-UNION ALL SELECT 'Wastes', 200, 200, 200, 'W', 5 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM framasbc.bc_tipe WHERE grp='W')
-UNION ALL SELECT 'Mold', 255, 250, 50, 'CG', 6 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM framasbc.bc_tipe WHERE tipe='Mold')
-UNION ALL SELECT 'Machine', 255, 250, 50, 'CG', 7 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM framasbc.bc_tipe WHERE tipe='Machine')
-UNION ALL SELECT 'Part Machine', 255, 250, 50, 'CG', 8 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM framasbc.bc_tipe WHERE tipe='Part Machine')
-UNION ALL SELECT 'Tools', 255, 250, 50, 'CG', 10 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM framasbc.bc_tipe WHERE tipe='Tools')
-UNION ALL SELECT 'Factory Equipment', 255, 250, 50, 'CG', 11 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM framasbc.bc_tipe WHERE tipe='Factory Equipment')
+SELECT 'Raw Materials', 56, 158, 13, 'RM', 1 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM framasbc.bc_tipe WHERE grp='RM')
+UNION ALL SELECT 'Supporting Material', 13, 148, 136, 'SM', 2 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM framasbc.bc_tipe WHERE grp='SM')
+UNION ALL SELECT 'Finished Goods', 24, 144, 255, 'FG', 3 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM framasbc.bc_tipe WHERE grp='FG')
+UNION ALL SELECT 'Work In Progress', 114, 46, 209, 'WI', 4 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM framasbc.bc_tipe WHERE grp='WI')
+UNION ALL SELECT 'Wastes', 108, 117, 125, 'W', 5 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM framasbc.bc_tipe WHERE grp='W')
+UNION ALL SELECT 'Mold', 250, 140, 22, 'CG', 6 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM framasbc.bc_tipe WHERE tipe='Mold')
+UNION ALL SELECT 'Machine', 245, 34, 45, 'CG', 7 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM framasbc.bc_tipe WHERE tipe='Machine')
+UNION ALL SELECT 'Sparepart', 47, 84, 235, 'CG', 8 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM framasbc.bc_tipe WHERE tipe='Sparepart')
+UNION ALL SELECT 'Tools', 235, 47, 150, 'CG', 10 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM framasbc.bc_tipe WHERE tipe='Tools')
+UNION ALL SELECT 'Factory Equipment', 19, 194, 194, 'CG', 11 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM framasbc.bc_tipe WHERE tipe='Factory Equipment')
 UNION ALL SELECT '-- SEMUA KLAS --', 255, 255, 255, '%', 0 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM framasbc.bc_tipe WHERE grp='%');
 
 CREATE TABLE IF NOT EXISTS framasbc.bc_kek_setting (
@@ -669,6 +671,96 @@ CREATE TABLE IF NOT EXISTS framasbc.bc_kek_setting (
   PRIMARY KEY (cmp_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 "@ | Out-Null
+
+$ceisaColsToAdd = @(
+    @{ Table = "bc_ceisa_header"; Col = "kode_jenis_pengeluaran"; Def = "VARCHAR(10) DEFAULT NULL" },
+    @{ Table = "bc_ceisa_header"; Col = "barang_kiriman"; Def = "VARCHAR(10) DEFAULT NULL" },
+    @{ Table = "bc_ceisa_header"; Col = "flag_konsol"; Def = "VARCHAR(10) DEFAULT NULL" },
+    @{ Table = "bc_ceisa_header"; Col = "kode_jenis_pengangkutan"; Def = "VARCHAR(10) DEFAULT NULL" },
+    @{ Table = "bc_ceisa_header"; Col = "flag_proporsional_netto"; Def = "VARCHAR(10) DEFAULT NULL" },
+    @{ Table = "bc_ceisa_barang"; Col = "flag_4_tahun"; Def = "VARCHAR(10) DEFAULT NULL" },
+    @{ Table = "bc_ceisa_barang"; Col = "kode_jenis_ekspor"; Def = "VARCHAR(10) DEFAULT NULL" },
+    @{ Table = "bc_ceisa_barang"; Col = "metode_penentuan_nilai"; Def = "VARCHAR(10) DEFAULT NULL" },
+    @{ Table = "bc_ceisa_barang"; Col = "alasan_metode_penentuan_nilai"; Def = "VARCHAR(255) DEFAULT NULL" },
+    @{ Table = "bc_ceisa_barang"; Col = "statement_perbedaan_harga"; Def = "VARCHAR(255) DEFAULT NULL" },
+    @{ Table = "bc_ceisa_entitas"; Col = "kode_kategori_konsolidator"; Def = "VARCHAR(10) DEFAULT NULL" },
+    @{ Table = "bc_ceisa_entitas"; Col = "kode_afiliasi"; Def = "VARCHAR(10) DEFAULT NULL" },
+    @{ Table = "bc_ceisa_kemasan"; Col = "nomor_segel"; Def = "VARCHAR(50) DEFAULT NULL" },
+    @{ Table = "bc_ceisa_kontainer"; Col = "nomor_segel"; Def = "VARCHAR(50) DEFAULT NULL" },
+    @{ Table = "bc_ceisa_pengangkut"; Col = "cara_pengangkutan_lainnya"; Def = "VARCHAR(100) DEFAULT NULL" }
+)
+foreach ($c in $ceisaColsToAdd) {
+    try {
+        Invoke-Mysql8 "ALTER TABLE framasbc.$($c.Table) ADD COLUMN $($c.Col) $($c.Def);" | Out-Null
+    } catch {}
+}
+
+# Harmonisasi 11 Departemen Resmi Framas & Auto-Assign Prefix bc_material
+try {
+    Invoke-Mysql8 @"
+INSERT INTO framasbc.bc_dept (cmp_id, kode, nama_dept, pic, gudang, aktif, setby) VALUES
+('', 'FI85', 'Moldshop', 'STAFF MOLDSHOP', 'N', 'Y', 'SYSTEM'),
+('', 'FI86', 'Maintenance', 'MEKANIK', 'N', 'Y', 'SYSTEM'),
+('', 'FI87', 'Production', 'STAFF PRODUKSI', 'N', 'Y', 'SYSTEM'),
+('', 'FI88', 'GA/Secretary', 'GA & SECRETARY', 'N', 'Y', 'SYSTEM'),
+('', 'FI89', 'IT', 'IT SUPPORT', 'N', 'Y', 'SYSTEM'),
+('', 'FI90', 'HRD', 'HRD & GA', 'N', 'Y', 'SYSTEM'),
+('', 'FI91', 'Lean', 'LEAN TEAM', 'N', 'Y', 'SYSTEM'),
+('', 'FI92', 'QA/QC/HSE', 'QA/QC/HSE INSP', 'N', 'Y', 'SYSTEM'),
+('', 'FI93', 'LAB', 'LAB ANALYST', 'N', 'Y', 'SYSTEM'),
+('', 'FI94', 'Dev', 'DEVELOPMENT TEAM', 'N', 'Y', 'SYSTEM'),
+('', 'FI96', 'Automation', 'STAFF AUTOMATION', 'N', 'Y', 'SYSTEM')
+ON DUPLICATE KEY UPDATE nama_dept = VALUES(nama_dept), aktif = 'Y';
+
+UPDATE framasbc.bc_material SET LOKASI = 'Moldshop', DEPT = 'Moldshop' WHERE KODE_BARANG LIKE 'FI85%' OR KODE_BARANG LIKE 'FI80%' OR KODE_BARANG LIKE 'FI72%' OR KODE_BARANG LIKE 'FI57%' OR KODE_BARANG LIKE 'FI84%';
+UPDATE framasbc.bc_material SET LOKASI = 'Maintenance', DEPT = 'Maintenance' WHERE KODE_BARANG LIKE 'FI86%' OR KODE_BARANG LIKE 'FIB6%';
+UPDATE framasbc.bc_material SET LOKASI = 'Production', DEPT = 'Production' WHERE KODE_BARANG LIKE 'FI87%';
+UPDATE framasbc.bc_material SET LOKASI = 'GA/Secretary', DEPT = 'GA/Secretary' WHERE KODE_BARANG LIKE 'FI88%';
+UPDATE framasbc.bc_material SET LOKASI = 'IT', DEPT = 'IT' WHERE KODE_BARANG LIKE 'FI89%';
+UPDATE framasbc.bc_material SET LOKASI = 'HRD', DEPT = 'HRD' WHERE KODE_BARANG LIKE 'FI90%';
+UPDATE framasbc.bc_material SET LOKASI = 'Lean', DEPT = 'Lean' WHERE KODE_BARANG LIKE 'FI91%';
+UPDATE framasbc.bc_material SET LOKASI = 'QA/QC/HSE', DEPT = 'QA/QC/HSE' WHERE KODE_BARANG LIKE 'FI92%';
+UPDATE framasbc.bc_material SET LOKASI = 'LAB', DEPT = 'LAB' WHERE KODE_BARANG LIKE 'FI93%';
+UPDATE framasbc.bc_material SET LOKASI = 'Dev', DEPT = 'Dev' WHERE KODE_BARANG LIKE 'FI94%';
+UPDATE framasbc.bc_material SET LOKASI = 'Automation', DEPT = 'Automation' WHERE KODE_BARANG LIKE 'FI96%';
+
+# Harmonisasi Kategori Klasifikasi Sparepart (menggantikan Part Machine)
+UPDATE framasbc.bc_tipe SET tipe = 'Sparepart' WHERE tipe = 'Part Machine';
+UPDATE framasbc.bc_material SET KLAS = 'Sparepart' WHERE KLAS = 'Part Machine';
+UPDATE framasbc.bc_1ab2 SET KLAS = 'Sparepart' WHERE KLAS = 'Part Machine';
+UPDATE framasbc.bc_1ab SET KLAS = 'Sparepart' WHERE KLAS = 'Part Machine';
+
+# Harmonisasi Kolom SUB_KLAS & Tabel Referensi bc_sub_klas untuk Moldshop
+CREATE TABLE IF NOT EXISTS framasbc.bc_sub_klas (
+  id INT NOT NULL AUTO_INCREMENT,
+  dept VARCHAR(50) NOT NULL DEFAULT 'Moldshop',
+  klas VARCHAR(50) NOT NULL,
+  sub_klas VARCHAR(50) NOT NULL,
+  idx INT NOT NULL DEFAULT 0,
+  PRIMARY KEY (id),
+  UNIQUE KEY idx_dept_klas_sub (dept, klas, sub_klas)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+INSERT INTO framasbc.bc_sub_klas (dept, klas, sub_klas, idx) VALUES
+('Moldshop', 'Tools', 'CNC TOOLS', 1),
+('Moldshop', 'Tools', 'MANUAL TOOLS', 2),
+('Moldshop', 'Tools', 'POLISHING', 3),
+('Moldshop', 'Sparepart', 'MOLD PART', 1),
+('Moldshop', 'Mold', 'MOLD MATERIAL', 1),
+('Moldshop', 'Mold', 'MOLDBASE', 2),
+('Moldshop', 'Mold', 'MOLD FINISH', 3),
+('Moldshop', 'Mold', 'MOLD SUBCON', 4)
+ON DUPLICATE KEY UPDATE idx = VALUES(idx);
+"@ | Out-Null
+
+    try {
+        Invoke-Mysql8 "ALTER TABLE framasbc.bc_material ADD COLUMN SUB_KLAS VARCHAR(50) DEFAULT NULL AFTER KLAS;" | Out-Null
+        Invoke-Mysql8 "ALTER TABLE framasbc.bc_material ADD INDEX idx_sub_klas (cmp_id, SUB_KLAS);" | Out-Null
+    } catch {}
+
+    Log "Harmonized 11 Framas departments, Sparepart klas, Sub-Klas Moldshop, and mapped bc_material prefixes"
+} catch {}
+
 Log "Phase4: Harmonization complete."
 
 $sum2 = Invoke-Mysql8 @"

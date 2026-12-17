@@ -13,6 +13,7 @@ if (session_status() === PHP_SESSION_NONE) {
 require_once __DIR__ . '/koneksi.php';
 require_once __DIR__ . '/app_settings_helper.php';
 require_once __DIR__ . '/visitor_logger.php';
+require_once __DIR__ . '/winline_helper.php';
 $appSettings = getAppSettings($koneksi);
 
 // Route URL /visitor atau parameter tab=visitor
@@ -53,6 +54,233 @@ if ($action === 'log_menu') {
 }
 
 // -------------------------------------------------------------
+// HELPER: OTENTIKASI & SINKRONISASI PENGGUNA DARI TABEL COM_USER (ERP)
+// -------------------------------------------------------------
+function authenticateComUser($koneksi, $username, $password) {
+    if (empty($username) || empty($password)) {
+        return ['status' => false, 'message' => 'Username dan password wajib diisi.'];
+    }
+
+    // Lindungi akun sistem dan administrator utama
+    if (in_array(strtolower($username), ['dp', 'admin', 'bc'])) {
+        return ['status' => false, 'message' => 'Akun sistem tidak diautentikasi via com_user.'];
+    }
+
+    if (!function_exists('getWinlineDb')) {
+        return ['status' => false, 'message' => 'Driver ERP Winline tidak tersedia.'];
+    }
+
+    $conn = getWinlineDb();
+    if (!$conn) {
+        return ['status' => false, 'message' => 'Koneksi ke database ERP (SQL Server) gagal.'];
+    }
+
+    $cleanUser = trim($username);
+    $sql = "SELECT USER_ID, USER_NAME, PASSWD, password_bin, CAST(Salt AS NVARCHAR(36)) AS SaltStr, blocked_flag 
+            FROM com_user 
+            WHERE UPPER(USER_ID) = UPPER(?)";
+    $stmt = sqlsrv_query($conn, $sql, [$cleanUser]);
+    if (!$stmt || !($cu = sqlsrv_fetch_array($stmt, SQLSRV_FETCH_ASSOC))) {
+        return ['status' => false, 'user_found' => false, 'message' => "Pengguna (Username) '$username' tidak ditemukan!"];
+    }
+
+    if (!empty($cu['blocked_flag']) && strtoupper(trim($cu['blocked_flag'])) === 'Y') {
+        return ['status' => false, 'blocked' => true, 'message' => "Akun pengguna '{$cu['USER_ID']}' sedang diblokir di sistem ERP. Hubungi Administrator."];
+    }
+
+    // Verifikasi password (SHA1 UTF-16LE Salt & Plaintext)
+    $saltStr   = trim($cu['SaltStr'] ?? '');
+    $dbBinHex  = strtolower(bin2hex($cu['password_bin'] ?? ''));
+    $plainPass = trim($cu['PASSWD'] ?? '');
+
+    $isValid = false;
+    if (!empty($saltStr)) {
+        // 1. Standar Winline / SQL Server: SHA1 dari UTF-16LE (password + Salt)
+        $sha1Utf16 = function_exists('iconv') ? sha1(iconv('UTF-8', 'UTF-16LE', $password . $saltStr)) : '';
+        if ($sha1Utf16 && substr($dbBinHex, 0, 40) === strtolower($sha1Utf16)) {
+            $isValid = true;
+        }
+        // 2. Fallback ASCII/UTF-8
+        if (!$isValid && substr($dbBinHex, 0, 40) === strtolower(sha1($password . $saltStr))) {
+            $isValid = true;
+        }
+    }
+    if (!$isValid && $plainPass !== '' && $plainPass !== '*************' && $plainPass === $password) {
+        $isValid = true;
+    }
+    if (!$isValid) {
+        // Fallback: Verifikasi hashbytes langsung via SQL Server
+        $sqlCheck = "SELECT CASE WHEN password_bin = HASHBYTES('SHA1', CAST(? AS NVARCHAR(100)) + CAST(Salt AS NVARCHAR(36))) THEN 1 
+                                 WHEN password_bin = HASHBYTES('SHA1', ? + CAST(Salt AS NVARCHAR(36))) THEN 1
+                                 ELSE 0 END as is_match 
+                     FROM com_user WHERE UPPER(USER_ID) = UPPER(?)";
+        $stmtChk = sqlsrv_query($conn, $sqlCheck, [$password, $password, $cleanUser]);
+        if ($stmtChk && ($rowChk = sqlsrv_fetch_array($stmtChk, SQLSRV_FETCH_ASSOC))) {
+            if ((int)$rowChk['is_match'] === 1) {
+                $isValid = true;
+            }
+        }
+    }
+
+    if (!$isValid) {
+        return ['status' => false, 'user_found' => true, 'message' => "Password pengguna '{$cu['USER_ID']}' salah!"];
+    }
+
+    // Hak akses default hanya untuk user BARU (user lama mempertahankan role & izin masing-masing)
+    $refStmt = $koneksi->query("SELECT role, lvl, oto, allowed_menus, allowed_docs FROM bc_ceisa_login WHERE user_id = 'framas' LIMIT 1");
+    $ref = ($refStmt && $r = $refStmt->fetch_assoc()) ? $r : [
+        'role' => 'operator',
+        'lvl' => 3,
+        'oto' => 'ALL',
+        'allowed_menus' => '["daftar_dokumen","it_inventory","inventory_modul","inv_material","inv_stock_transfer","inv_warehouse_in","inv_warehouse_delivery","inv_transfer_bc27","winline_sales_invoice","winline_dn_transfer","winline_purchase_order","department_request","winline_idn","winline_compare_inv","winline_material_compare","winline_reconcile_idn","plant_mismatch_report","audit_final_report"]',
+        'allowed_docs' => '*'
+    ];
+
+    $uId   = strtolower(trim($cu['USER_ID']));
+    $uName = trim($cu['USER_NAME']) ?: $cu['USER_ID'];
+    $plants = ['*', 'FRM-1', 'FRM-2', 'FRM-3', 'PDPLB'];
+
+    // Upsert ke bc_ceisa_login di MySQL lokal: jangan timpa role/izin user yang sudah dikonfigurasi
+    $insStmt = $koneksi->prepare("INSERT INTO bc_ceisa_login 
+        (cmp_id, user_id, nama_lengkap, password, lvl, role, allowed_menus, allowed_docs, is_active, oto, last_cmp_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'FRM-1')
+        ON DUPLICATE KEY UPDATE 
+            nama_lengkap = VALUES(nama_lengkap),
+            password = VALUES(password),
+            lvl = IF(lvl IS NULL OR lvl = '' OR lvl = '0', VALUES(lvl), lvl),
+            role = IF(role IS NULL OR role = '', VALUES(role), role),
+            allowed_menus = IF(allowed_menus IS NULL OR allowed_menus = '', VALUES(allowed_menus), allowed_menus),
+            allowed_docs = IF(allowed_docs IS NULL OR allowed_docs = '', VALUES(allowed_docs), allowed_docs),
+            is_active = 1,
+            oto = IF(oto IS NULL OR oto = '', VALUES(oto), oto)");
+
+    if ($insStmt) {
+        foreach ($plants as $pCmp) {
+            $insStmt->bind_param("ssssissss", 
+                $pCmp, 
+                $uId, 
+                $uName, 
+                $password, 
+                $ref['lvl'], 
+                $ref['role'], 
+                $ref['allowed_menus'], 
+                $ref['allowed_docs'], 
+                $ref['oto']
+            );
+            $insStmt->execute();
+        }
+        $insStmt->close();
+    }
+
+    // Ambil kembali konfigurasi aktual user dari bc_ceisa_login (agar role/menu custom & last_cmp_id tetap terjaga)
+    $actualUser = null;
+    $actStmt = $koneksi->prepare("SELECT cmp_id, user_id, nama_lengkap, password, lvl, role, allowed_menus, allowed_docs, is_active, oto, last_cmp_id 
+                                  FROM bc_ceisa_login 
+                                  WHERE user_id = ? 
+                                  ORDER BY (last_cmp_id IS NOT NULL AND last_cmp_id != '' AND UPPER(last_cmp_id) != 'SYSTEM') DESC, updated_at DESC, (cmp_id != '*') DESC 
+                                  LIMIT 1");
+    if ($actStmt) {
+        $actStmt->bind_param("s", $uId);
+        $actStmt->execute();
+        $actRes = $actStmt->get_result();
+        if ($actRes && $actRow = $actRes->fetch_assoc()) {
+            $actualUser = $actRow;
+        }
+        $actStmt->close();
+    }
+
+    // Update last_login di com_user (SQL Server)
+    @sqlsrv_query($conn, "UPDATE com_user SET last_login = GETDATE() WHERE UPPER(USER_ID) = UPPER(?)", [$cleanUser]);
+
+    return [
+        'status' => true,
+        'user' => $actualUser ?: [
+            'cmp_id'        => '*',
+            'user_id'       => $uId,
+            'nama_lengkap'  => $uName,
+            'password'      => $password,
+            'lvl'           => $ref['lvl'],
+            'role'          => $ref['role'],
+            'allowed_menus' => $ref['allowed_menus'],
+            'allowed_docs'  => $ref['allowed_docs'],
+            'is_active'     => 1,
+            'oto'           => $ref['oto'],
+            'last_cmp_id'   => 'FRM-1'
+        ]
+    ];
+}
+
+// Helper terpusat untuk membaca & menyimpan LAST company per-user (terisolasi antar pengguna)
+function resolveUserLastCompany($koneksi, $userId, $dbLastCmp = '', $explicitLoginCmp = '', $userRowCmp = '') {
+    $uidKey = strtolower(trim((string)$userId));
+    $candidates = [];
+
+    // Prioritaskan pilihan plant eksplisit dari form login (mis. klik pill FRM-1/FRM-2/FRM-3/PDPLB)
+    $expVal = trim((string)$explicitLoginCmp);
+    if ($expVal !== '' && !in_array(strtolower($expVal), ['framas', 'admin', 'auto', 'system', '*'], true)) {
+        $candidates[] = $expVal;
+    }
+
+    $dbVal = trim((string)$dbLastCmp);
+    if ($dbVal !== '' && $dbVal !== '*' && strtoupper($dbVal) !== 'SYSTEM') {
+        $candidates[] = $dbVal;
+    }
+
+    // Hanya baca cookie spesifik per user (bukan cookie global agar antar user tidak saling menimpa)
+    if ($uidKey !== '' && !empty($_COOKIE['ceisa_last_cmp_' . $uidKey])) {
+        $ckVal = trim((string)$_COOKIE['ceisa_last_cmp_' . $uidKey]);
+        if ($ckVal !== '' && $ckVal !== '*' && strtoupper($ckVal) !== 'SYSTEM') {
+            $candidates[] = $ckVal;
+        }
+    }
+
+    $rowVal = trim((string)$userRowCmp);
+    if ($rowVal !== '' && $rowVal !== '*' && strtoupper($rowVal) !== 'SYSTEM') {
+        $candidates[] = $rowVal;
+    }
+
+    $candidates[] = 'FRM-1';
+
+    $chkStmt = $koneksi->prepare("SELECT cmp_id FROM bc_ceisa_company WHERE (cmp_id = ? OR subdomain = ?) AND UPPER(cmp_id) != 'SYSTEM' LIMIT 1");
+    if ($chkStmt) {
+        foreach ($candidates as $cand) {
+            $chkStmt->bind_param("ss", $cand, $cand);
+            $chkStmt->execute();
+            $chkRes = $chkStmt->get_result();
+            if ($chkRes && ($row = $chkRes->fetch_assoc())) {
+                $chkStmt->close();
+                return $row['cmp_id'];
+            }
+        }
+        $chkStmt->close();
+    }
+    return 'FRM-1';
+}
+
+function saveUserLastCompany($koneksi, $userId, $cmpId) {
+    $uidClean = strtolower(trim((string)$userId));
+    $cmpClean = trim((string)$cmpId);
+    if ($uidClean === '' || $cmpClean === '' || $cmpClean === '*' || strtoupper($cmpClean) === 'SYSTEM') {
+        return;
+    }
+
+    $stmt = $koneksi->prepare("UPDATE bc_ceisa_login SET last_cmp_id = ?, updated_at = NOW() WHERE LOWER(user_id) = ?");
+    if ($stmt) {
+        $stmt->bind_param("ss", $cmpClean, $uidClean);
+        $stmt->execute();
+        $stmt->close();
+    }
+
+    if (!headers_sent()) {
+        @setcookie('ceisa_last_cmp_' . $uidClean, $cmpClean, time() + (365 * 86400), '/');
+        // Bersihkan cookie global lama agar tidak memengaruhi user lain di browser yang sama
+        if (isset($_COOKIE['ceisa_last_cmp'])) {
+            @setcookie('ceisa_last_cmp', '', time() - 3600, '/');
+        }
+    }
+}
+
+// -------------------------------------------------------------
 // 1. AJAX API: LOGIN
 // -------------------------------------------------------------
 if ($action === 'login') {
@@ -70,7 +298,9 @@ if ($action === 'login') {
     $isSuperAttempt = ($username === 'dp' || (empty($username) && strtolower($cmp_id) === 'admin'));
     if ($isSuperAttempt) {
         $checkAdmin = $koneksi->query("SELECT user_id, nama_lengkap, password, role, last_cmp_id FROM bc_ceisa_login 
-                                       WHERE user_id = 'dp' AND (role = 'superadmin' OR cmp_id = 'SYSTEM') LIMIT 1");
+                                       WHERE user_id = 'dp' AND (role = 'superadmin' OR cmp_id = 'SYSTEM') 
+                                       ORDER BY (last_cmp_id IS NOT NULL AND last_cmp_id != '' AND UPPER(last_cmp_id) != 'SYSTEM') DESC, updated_at DESC, (cmp_id = 'SYSTEM') DESC 
+                                       LIMIT 1");
         $validPass = '';
         $adminUserRow = null;
         if ($checkAdmin && $ar = $checkAdmin->fetch_assoc()) {
@@ -79,6 +309,7 @@ if ($action === 'login') {
         }
 
         if (!empty($validPass) && $password === $validPass) {
+            session_regenerate_id(true);
             $loggedUserId = $adminUserRow['user_id'] ?? 'dp';
             $loggedName   = $adminUserRow['nama_lengkap'] ?? 'Super Administrator (DP)';
 
@@ -92,11 +323,8 @@ if ($action === 'login') {
             $_SESSION['allowed_menus']    = ['*'];
             $_SESSION['allowed_docs']     = ['*'];
 
-            // Tentukan Perusahaan Aktif Berdasarkan Pilihan Terakhir Pengguna (Khusus Framas: Default ke FRM-1)
-            $prefCmp = !empty($adminUserRow['last_cmp_id']) ? $adminUserRow['last_cmp_id'] : ($_COOKIE['ceisa_last_cmp_' . $loggedUserId] ?? ($_COOKIE['ceisa_last_cmp'] ?? 'FRM-1'));
-            if (strtoupper($prefCmp) === 'SYSTEM' || !in_array($prefCmp, ['FRM-1', 'FRM-2', 'FRM-3', 'PDPLB'])) {
-                $prefCmp = 'FRM-1';
-            }
+            // Tentukan Perusahaan Aktif Berdasarkan Pilihan Terakhir Pengguna (Khusus per user, terisolasi dari user lain)
+            $prefCmp = resolveUserLastCompany($koneksi, $loggedUserId, $adminUserRow['last_cmp_id'] ?? '', $cmp_id, '');
             $cStmt = $koneksi->prepare("SELECT cmp_id, cmp_name, npwp, logo, subdomain, IFNULL(card_color, '') as card_color, IFNULL(IS_INV, 1) as IS_INV, IFNULL(company_roles, 'tpb') as company_roles, allowed_docs, IFNULL(ERP_Name, '-') as ERP_Name FROM bc_ceisa_company WHERE cmp_id = ? OR subdomain = ? LIMIT 1");
             $cStmt->bind_param("ss", $prefCmp, $prefCmp);
             $cStmt->execute();
@@ -120,6 +348,17 @@ if ($action === 'login') {
                 $_SESSION['company_logo']       = $comp['logo'] ?? '';
                 $_SESSION['company_subdomain']  = $comp['subdomain'] ?? '';
                 $_SESSION['company_card_color'] = $comp['card_color'] ?? '';
+                saveUserLastCompany($koneksi, $loggedUserId, $comp['cmp_id']);
+            }
+
+            // Remember Me untuk Super Administrator
+            $remember = !empty($_POST['remember']) && ($_POST['remember'] === '1' || $_POST['remember'] === 'true');
+            if ($remember) {
+                @setcookie('ceisa_remember_user', $loggedUserId, time() + (86400 * 30), '/');
+                $params = session_get_cookie_params();
+                @setcookie(session_name(), session_id(), time() + (86400 * 30), $params["path"], $params["domain"], $params["secure"], $params["httponly"]);
+            } else {
+                @setcookie('ceisa_remember_user', '', time() - 3600, '/');
             }
 
             // Catat log pengunjung login
@@ -152,44 +391,71 @@ if ($action === 'login') {
         exit;
     }
 
-    // Cari akun pengguna di tabel bc_ceisa_login berdasarkan user_id
+    // Cari akun pengguna di tabel bc_ceisa_login berdasarkan user_id (prioritaskan yang memiliki last_cmp_id terbaru)
     $uStmt = $koneksi->prepare("SELECT cmp_id, user_id, nama_lengkap, password, lvl, role, allowed_menus, allowed_docs, is_active, oto, last_cmp_id 
                                 FROM bc_ceisa_login 
                                 WHERE user_id = ? 
-                                ORDER BY (cmp_id != '*') DESC LIMIT 1");
+                                ORDER BY (last_cmp_id IS NOT NULL AND last_cmp_id != '' AND UPPER(last_cmp_id) != 'SYSTEM') DESC, updated_at DESC, (cmp_id != '*') DESC 
+                                LIMIT 1");
     $uStmt->bind_param("s", $username);
     $uStmt->execute();
     $uRes = $uStmt->get_result();
 
-    if ($uRes && $u = $uRes->fetch_assoc()) {
+    $u = ($uRes && $uRow = $uRes->fetch_assoc()) ? $uRow : null;
+    $uStmt->close();
+
+    $authenticated = false;
+
+    // 1. Cek di tabel bc_ceisa_login lokal
+    if ($u) {
         if ((int)$u['is_active'] === 0) {
             echo json_encode(['status' => 'ERROR', 'message' => "Akun pengguna '$username' sedang dinonaktifkan. Hubungi Administrator."]);
-            $uStmt->close();
             exit;
         }
+        if ($u['password'] === $password) {
+            $authenticated = true;
+        }
+    }
 
-        if ($u['password'] !== $password) {
-            echo json_encode(['status' => 'ERROR', 'message' => "Password pengguna '$username' salah!"]);
-            $uStmt->close();
+    // 2. Jika belum cocok atau user belum ada di lokal, verifikasi ke tabel com_user (SQL Server ERP)
+    if (!$authenticated) {
+        $comAuth = authenticateComUser($koneksi, $username, $password);
+        if ($comAuth['status'] === true) {
+            $u = $comAuth['user'];
+            $authenticated = true;
+        } elseif (!empty($comAuth['blocked'])) {
+            echo json_encode(['status' => 'ERROR', 'message' => $comAuth['message']]);
             exit;
+        } elseif ($u && $u['password'] !== $password) {
+            echo json_encode(['status' => 'ERROR', 'message' => "Password pengguna '$username' salah!"]);
+            exit;
+        } elseif (!empty($comAuth['user_found'])) {
+            echo json_encode(['status' => 'ERROR', 'message' => $comAuth['message']]);
+            exit;
+        } else {
+            echo json_encode(['status' => 'ERROR', 'message' => $comAuth['message'] ?? "Pengguna (Username) '$username' tidak ditemukan!"]);
+            exit;
+        }
+    }
+
+    if ($authenticated && $u) {
+        session_regenerate_id(true);
+        // Remember Me untuk Pengguna
+        $remember = !empty($_POST['remember']) && ($_POST['remember'] === '1' || $_POST['remember'] === 'true');
+        if ($remember) {
+            @setcookie('ceisa_remember_user', $username, time() + (86400 * 30), '/');
+            $params = session_get_cookie_params();
+            @setcookie(session_name(), session_id(), time() + (86400 * 30), $params["path"], $params["domain"], $params["secure"], $params["httponly"]);
+        } else {
+            @setcookie('ceisa_remember_user', '', time() - 3600, '/');
         }
 
         $userRole     = strtolower($u['role'] ?: 'operator');
         $isSuper      = ($u['user_id'] === 'dp' || $userRole === 'superadmin');
         $isCompAdmin  = ($userRole === 'admin' && !$isSuper);
 
-        // Tentukan Perusahaan AKTIF Sesuai Pilihan Sebelumnya Masing-Masing User
-        $prefCmp = !empty($u['last_cmp_id']) ? $u['last_cmp_id'] : ($_COOKIE['ceisa_last_cmp_' . $u['user_id']] ?? ($_COOKIE['ceisa_last_cmp'] ?? ''));
-        if (empty($prefCmp) || $prefCmp === '*') {
-            // Jika ada cmp_id yang dikirim dari form dan spesifik (bukan 'framas' atau 'admin')
-            if (!empty($cmp_id) && !in_array($cmp_id, ['framas', 'admin', 'auto'])) {
-                $prefCmp = $cmp_id;
-            } elseif ($u['cmp_id'] !== '*' && !empty($u['cmp_id'])) {
-                $prefCmp = $u['cmp_id'];
-            } else {
-                $prefCmp = 'FRM-1';
-            }
-        }
+        // Tentukan Perusahaan AKTIF Sesuai Pilihan Terakhir Masing-Masing User (terisolasi per user_id)
+        $prefCmp = resolveUserLastCompany($koneksi, $u['user_id'], $u['last_cmp_id'] ?? '', $cmp_id, $u['cmp_id'] ?? '');
 
         // Ambil data perusahaan aktif dari bc_ceisa_company
         $compStmt = $koneksi->prepare("SELECT cmp_id, cmp_name, npwp, logo, subdomain, IFNULL(card_color, '') as card_color, IFNULL(IS_INV, 1) as IS_INV, IFNULL(company_roles, 'tpb') as company_roles, allowed_docs, IFNULL(ERP_Name, '-') as ERP_Name FROM bc_ceisa_company WHERE cmp_id = ? OR subdomain = ? LIMIT 1");
@@ -209,11 +475,8 @@ if ($action === 'login') {
             exit;
         }
 
-        // Simpan preferensi perusahaan aktif ke database dan cookie
-        $escTarget = $koneksi->real_escape_string($comp['cmp_id']);
-        $koneksi->query("UPDATE bc_ceisa_login SET last_cmp_id = '{$escTarget}' WHERE user_id = '{$u['user_id']}'");
-        @setcookie('ceisa_last_cmp_' . $u['user_id'], $comp['cmp_id'], time() + (365 * 86400), '/');
-        @setcookie('ceisa_last_cmp', $comp['cmp_id'], time() + (365 * 86400), '/');
+        // Simpan preferensi perusahaan aktif ke database dan cookie spesifik user ini
+        saveUserLastCompany($koneksi, $u['user_id'], $comp['cmp_id']);
 
         // Hak Switch Perusahaan (Aktif untuk seluruh user Framas)
         $canSwitch = $isSuper 
@@ -239,6 +502,21 @@ if ($action === 'login') {
         $_SESSION['company_logo']     = $comp['logo'] ?? '';
         $_SESSION['company_subdomain']= $comp['subdomain'] ?? '';
         $_SESSION['company_card_color']= $comp['card_color'] ?? '';
+
+        // Ambil konfigurasi izin spesifik untuk plant aktif tujuan ($comp['cmp_id'])
+        $uActiveStmt = $koneksi->prepare("SELECT allowed_menus, allowed_docs, role FROM bc_ceisa_login WHERE user_id = ? AND (cmp_id = ? OR cmp_id = '*') ORDER BY (cmp_id = ?) DESC LIMIT 1");
+        if ($uActiveStmt) {
+            $uActiveStmt->bind_param("sss", $u['user_id'], $comp['cmp_id'], $comp['cmp_id']);
+            $uActiveStmt->execute();
+            $uActiveRes = $uActiveStmt->get_result();
+            if ($uActiveRes && $uActiveRow = $uActiveRes->fetch_assoc()) {
+                $userRole = strtolower($uActiveRow['role'] ?: $userRole);
+                $_SESSION['user_role'] = $userRole;
+                $u['allowed_menus'] = $uActiveRow['allowed_menus'];
+                $u['allowed_docs']  = $uActiveRow['allowed_docs'];
+            }
+            $uActiveStmt->close();
+        }
 
         if ($userRole === 'bc') {
             $_SESSION['allowed_menus'] = ['it_inventory'];
@@ -278,7 +556,6 @@ if ($action === 'login') {
             'cmp_name'         => $comp['cmp_name'],
             'message'          => "Login berhasil sebagai {$u['user_id']}! Perusahaan aktif: [{$comp['cmp_id']}] {$comp['cmp_name']}"
         ]);
-        $uStmt->close();
         exit;
     }
 
@@ -290,6 +567,7 @@ if ($action === 'login') {
         $cRes = $cStmt->get_result();
         if ($cRes && $comp = $cRes->fetch_assoc()) {
             if ($comp['app_password'] === $password) {
+                session_regenerate_id(true);
                 $_SESSION['is_super_admin']   = false;
                 $_SESSION['is_company_admin'] = true;
                 $_SESSION['is_admin']         = false;
@@ -363,6 +641,28 @@ if ($action === 'switch_company') {
                 $_SESSION['user_allowed_docs'] = ['*'];
                 $_SESSION['allowed_docs']      = ['*'];
             } else {
+                // Sinkronkan allowed_menus dan allowed_docs untuk plant tujuan saat switch company
+                $sessUid = $_SESSION['user_id'] ?? '';
+                if (!empty($sessUid)) {
+                    $swStmt = $koneksi->prepare("SELECT allowed_menus, allowed_docs, role FROM bc_ceisa_login WHERE user_id = ? AND (cmp_id = ? OR cmp_id = '*') ORDER BY (cmp_id = ?) DESC LIMIT 1");
+                    if ($swStmt) {
+                        $swStmt->bind_param("sss", $sessUid, $comp['cmp_id'], $comp['cmp_id']);
+                        $swStmt->execute();
+                        $swRes = $swStmt->get_result();
+                        if ($swRes && $swRow = $swRes->fetch_assoc()) {
+                            $swRole = strtolower($swRow['role'] ?: 'operator');
+                            $_SESSION['user_role'] = $swRole;
+                            if ($swRole === 'bc') {
+                                $_SESSION['allowed_menus'] = ['it_inventory'];
+                            } else {
+                                $sm = $swRow['allowed_menus'];
+                                $_SESSION['allowed_menus'] = ($sm === '*' || empty($sm)) ? ['*'] : (json_decode($sm, true) ?: [$sm]);
+                            }
+                            $_SESSION['user_allowed_docs'] = ceisa_parse_docs($swRow['allowed_docs']);
+                        }
+                        $swStmt->close();
+                    }
+                }
                 $uDocs = ceisa_parse_docs($_SESSION['user_allowed_docs'] ?? '*');
                 $_SESSION['allowed_docs'] = (in_array('*', $uDocs) || in_array('ALL', $uDocs)) ? $_SESSION['company_allowed_docs'] : array_values(array_intersect($uDocs, $_SESSION['company_allowed_docs']));
             }
@@ -371,15 +671,11 @@ if ($action === 'switch_company') {
             $_SESSION['company_subdomain']  = $comp['subdomain'] ?? '';
             $_SESSION['company_card_color'] = $comp['card_color'] ?? '';
 
-            // Simpan preferensi perusahaan aktif ke database untuk user saat ini agar persist saat login berikutnya
+            // Simpan preferensi perusahaan aktif ke database dan cookie spesifik user saat ini agar persist saat login berikutnya
             $currentUserId = $_SESSION['user_id'] ?? '';
             if (!empty($currentUserId)) {
-                $escUid = $koneksi->real_escape_string($currentUserId);
-                $escCmp = $koneksi->real_escape_string($comp['cmp_id']);
-                $koneksi->query("UPDATE bc_ceisa_login SET last_cmp_id = '{$escCmp}' WHERE user_id = '{$escUid}'");
-                @setcookie('ceisa_last_cmp_' . $currentUserId, $comp['cmp_id'], time() + (365 * 86400), '/');
+                saveUserLastCompany($koneksi, $currentUserId, $comp['cmp_id']);
             }
-            @setcookie('ceisa_last_cmp', $comp['cmp_id'], time() + (365 * 86400), '/');
 
             echo json_encode([
                 'status'        => 'OK',
@@ -437,6 +733,12 @@ if ($action === 'get_companies') {
 // -------------------------------------------------------------
 if ($action === 'change_password') {
     header('Content-Type: application/json; charset=utf-8');
+    if (empty($_SESSION['user_id']) || empty($_SESSION['company_cmp_id'])) {
+        http_response_code(401);
+        echo json_encode(['status' => 'ERROR', 'message' => 'Sesi login telah berakhir atau belum terautentikasi.']);
+        exit;
+    }
+
     $oldPass = trim($_POST['old_password'] ?? '');
     $newPass = trim($_POST['new_password'] ?? '');
 
@@ -451,11 +753,16 @@ if ($action === 'change_password') {
 
     if (!empty($_SESSION['is_admin'])) {
         $sessUser = $_SESSION['user_id'] ?? 'dp';
-        $uEsc = $koneksi->real_escape_string($sessUser);
-        $chk = $koneksi->query("SELECT password FROM bc_ceisa_login WHERE (user_id = '{$uEsc}' OR user_id = 'dp') AND (role = 'superadmin' OR cmp_id = 'SYSTEM') ORDER BY (user_id = '{$uEsc}') DESC LIMIT 1");
         $curr = '';
-        if ($chk && $cr = $chk->fetch_assoc()) {
-            $curr = $cr['password'] ?? '';
+        $chkStmt = $koneksi->prepare("SELECT password FROM bc_ceisa_login WHERE (user_id = ? OR user_id = 'dp') AND (role = 'superadmin' OR cmp_id = 'SYSTEM') ORDER BY (user_id = ?) DESC LIMIT 1");
+        if ($chkStmt) {
+            $chkStmt->bind_param("ss", $sessUser, $sessUser);
+            $chkStmt->execute();
+            $chkRes = $chkStmt->get_result();
+            if ($chkRes && $cr = $chkRes->fetch_assoc()) {
+                $curr = $cr['password'] ?? '';
+            }
+            $chkStmt->close();
         }
         if (empty($curr) || $oldPass !== $curr) {
             echo json_encode(['status' => 'ERROR', 'message' => 'Password lama Administrator salah!']);
@@ -470,7 +777,7 @@ if ($action === 'change_password') {
         echo json_encode(['status' => 'OK', 'message' => 'Password Administrator berhasil diperbarui!']);
         exit;
     } else {
-        $currentCmp = trim($_POST['cmp_id'] ?? ($_SESSION['company_cmp_id'] ?? ''));
+        $currentCmp = trim($_SESSION['company_cmp_id'] ?? '');
         if (empty($currentCmp)) {
             echo json_encode(['status' => 'ERROR', 'message' => 'Sesi login telah berakhir atau ID perusahaan tidak disertakan.']);
             exit;
@@ -510,8 +817,15 @@ if ($action === 'change_password') {
 // -------------------------------------------------------------
 if ($action === 'get_alert_notifications') {
     header('Content-Type: application/json; charset=utf-8');
-    
-    $activeCmpId   = trim($_GET['cmp_id'] ?? ($_SESSION['company_cmp_id'] ?? ''));
+    if (empty($_SESSION['user_id']) || empty($_SESSION['company_cmp_id'])) {
+        http_response_code(401);
+        echo json_encode(['status' => 'ERROR', 'message' => 'Sesi login diperlukan.']);
+        exit;
+    }
+
+    $requestedCmp  = trim($_GET['cmp_id'] ?? '');
+    $canSwitchCmp  = !empty($_SESSION['is_super_admin']) || !empty($_SESSION['is_admin']) || !empty($_SESSION['can_switch_company']);
+    $activeCmpId   = ($canSwitchCmp && $requestedCmp !== '') ? $requestedCmp : trim($_SESSION['company_cmp_id'] ?? '');
     $activeCmpNpwp = trim($_SESSION['company_npwp'] ?? '');
     $cleanCmp      = $koneksi->real_escape_string($activeCmpId);
     $cmpNpwpDigits = preg_replace('/[^0-9]/', '', $activeCmpNpwp);
@@ -709,67 +1023,9 @@ if ($isFramasPortal) {
     $isSubdomainUnregistered = false;
 }
 
-// Deteksi URL Query Parameter Khusus Perusahaan (misal: ?cmp=RMB atau ?cmp=TVL atau ?company=rmb)
-// Otomatis membuka portal langsung khusus untuk user perusahaan bersangkutan (user RMB saja, is_admin = false)
-$urlCmpParam = trim($_GET['cmp'] ?? $_GET['company'] ?? '');
-if (!empty($urlCmpParam) && isset($koneksi) && $koneksi) {
-    $cmpLookup = $koneksi->prepare("SELECT cmp_id, cmp_name, npwp, logo, subdomain, IFNULL(card_color, '') as card_color, IFNULL(IS_INV, 1) as IS_INV, IFNULL(company_roles, 'tpb') as company_roles, IFNULL(ERP_Name, '-') as ERP_Name FROM bc_ceisa_company WHERE (cmp_id = ? OR LOWER(cmp_id) = LOWER(?) OR LOWER(subdomain) = LOWER(?) OR npwp = ?) AND is_active = 1 LIMIT 1");
-    if ($cmpLookup) {
-        $cmpLookup->bind_param("ssss", $urlCmpParam, $urlCmpParam, $urlCmpParam, $urlCmpParam);
-        $cmpLookup->execute();
-        $resComp = $cmpLookup->get_result();
-        if ($resComp && $cRow = $resComp->fetch_assoc()) {
-            $_SESSION['is_admin']          = false; // Non-admin: akun khusus per user perusahaan
-            $_SESSION['user_id']           = $cRow['subdomain'] ?: $cRow['cmp_id'];
-            $_SESSION['user_name']         = $cRow['cmp_name'];
-            $_SESSION['user_role']         = 'User ' . $cRow['cmp_name'];
-            $_SESSION['company_cmp_id']    = $cRow['cmp_id'];
-            $_SESSION['company_name']      = $cRow['cmp_name'];
-            $_SESSION['company_npwp']      = $cRow['npwp'];
-            $_SESSION['is_inv']            = (int)$cRow['IS_INV'];
-            $_SESSION['company_roles']     = $cRow['company_roles'] ?: 'tpb';
-            $_SESSION['company_erp_name']  = $cRow['ERP_Name'] ?: '-';
-            $_SESSION['company_logo']      = $cRow['logo'] ?? '';
-            $_SESSION['company_subdomain'] = $cRow['subdomain'] ?? '';
-            $_SESSION['company_card_color']= $cRow['card_color'] ?? '';
-            $_SESSION['allowed_menus']     = ['*'];
-            $_SESSION['allowed_docs']      = ['*'];
-
-            // Jika ada parameter &user=... khusus, periksa hak akses profil pengguna spesifik
-            if (!empty($_GET['user'])) {
-                $specificUser = trim($_GET['user']);
-                $uStmt = $koneksi->prepare("SELECT user_id, nama_lengkap, role, allowed_menus, allowed_docs FROM bc_ceisa_login WHERE user_id = ? AND cmp_id = ? AND is_active = 1 LIMIT 1");
-                if ($uStmt) {
-                    $uStmt->bind_param("ss", $specificUser, $cRow['cmp_id']);
-                    $uStmt->execute();
-                    $uRes = $uStmt->get_result();
-                    if ($uRes && $uData = $uRes->fetch_assoc()) {
-                        $_SESSION['user_id']   = $uData['user_id'];
-                        $_SESSION['user_name'] = !empty($uData['nama_lengkap']) ? $uData['nama_lengkap'] : $uData['user_id'];
-                        $userRole              = $uData['role'] ?: 'operator';
-                        $_SESSION['user_role'] = $userRole;
-                        $isSuper               = ($uData['user_id'] === 'dp' || $userRole === 'superadmin');
-                        $_SESSION['is_super_admin']   = $isSuper;
-                        $_SESSION['is_company_admin'] = ($userRole === 'admin' && !$isSuper);
-                        $_SESSION['is_admin']         = $isSuper;
-                        if ($userRole === 'bc') {
-                            $_SESSION['allowed_menus'] = ['it_inventory'];
-                        } else {
-                            $m = $uData['allowed_menus'];
-                            $_SESSION['allowed_menus'] = ($m === '*' || empty($m)) ? ['*'] : (json_decode($m, true) ?: [$m]);
-                        }
-                        $d = $uData['allowed_docs'];
-                        $_SESSION['allowed_docs']  = ($d === '*' || empty($d)) ? ['*'] : (json_decode($d, true) ?: [$d]);
-                    }
-                    $uStmt->close();
-                }
-            }
-        }
-        $cmpLookup->close();
-    }
-}
-
-$isLoggedIn       = !empty($_SESSION['company_cmp_id']);
+// Auto-login via parameter URL (?cmp= / ?company= / ?user=) dinonaktifkan demi keamanan.
+// Autentikasi wajib melalui form login (action=login) dengan kredensial yang valid.
+$isLoggedIn       = !empty($_SESSION['company_cmp_id']) && !empty($_SESSION['user_id']);
 $isSuperAdmin     = !empty($_SESSION['is_super_admin']);
 $isCompanyAdmin   = !empty($_SESSION['is_company_admin']);
 $isAdmin          = $isSuperAdmin; // Strict: $isAdmin merujuk khusus pada Super Administrator
@@ -884,19 +1140,27 @@ if (empty($sessionCardColor) || $sessionCardColor === 'default') {
     }
 }
 
-// Sinkronisasi Hak Akses Dokumen Pengguna yang Sedang Login
+// Sinkronisasi Hak Akses Dokumen & Menu Pengguna yang Sedang Login
 if (!empty($_SESSION['is_super_admin'])) {
     $_SESSION['user_allowed_docs'] = ['*'];
     $_SESSION['allowed_docs'] = ['*'];
 } else {
     if (!empty($sessionUserId) && !empty($sessionCmpId) && isset($koneksi) && $koneksi) {
-        $uStmt = $koneksi->prepare("SELECT allowed_docs, role FROM bc_ceisa_login WHERE user_id = ? AND cmp_id = ? LIMIT 1");
+        $uStmt = $koneksi->prepare("SELECT allowed_menus, allowed_docs, role FROM bc_ceisa_login WHERE user_id = ? AND (cmp_id = ? OR cmp_id = '*') ORDER BY (cmp_id = ?) DESC LIMIT 1");
         if ($uStmt) {
-            $uStmt->bind_param("ss", $sessionUserId, $sessionCmpId);
+            $uStmt->bind_param("sss", $sessionUserId, $sessionCmpId, $sessionCmpId);
             $uStmt->execute();
             $uRes = $uStmt->get_result();
             if ($uRes && $uRow = $uRes->fetch_assoc()) {
                 $_SESSION['user_allowed_docs'] = ceisa_parse_docs($uRow['allowed_docs']);
+                $curRole = strtolower($uRow['role'] ?: 'operator');
+                $_SESSION['user_role'] = $curRole;
+                if ($curRole === 'bc') {
+                    $_SESSION['allowed_menus'] = ['it_inventory'];
+                } else {
+                    $m = $uRow['allowed_menus'];
+                    $_SESSION['allowed_menus'] = ($m === '*' || empty($m)) ? ['*'] : (json_decode($m, true) ?: [$m]);
+                }
             }
             $uStmt->close();
         }
@@ -922,6 +1186,23 @@ if (!$isSuperAdmin) {
 }
 $appSettings = getAppSettings($koneksi, $activeAppCmpId);
 $appUpdateVersion = getAppUpdateVersion();
+
+$enableWorkspaceTabs = true;
+if (isset($appSettings['enable_workspace_tabs'])) {
+    $enableWorkspaceTabs = ((string)$appSettings['enable_workspace_tabs'] === '1');
+} elseif (isset($_SESSION['use_tabs'])) {
+    $enableWorkspaceTabs = ((int)$_SESSION['use_tabs'] === 1);
+} elseif (isset($sessionUseTabs)) {
+    $enableWorkspaceTabs = ((int)$sessionUseTabs === 1);
+}
+
+// Khusus Role BC (Petugas Bea Cukai): WAJIB menggunakan Single Window View (Nonaktifkan Tab Workspace)
+$effectiveUserRole = strtolower($_SESSION['user_role'] ?? 'operator');
+if ($effectiveUserRole === 'bc') {
+    $enableWorkspaceTabs = false;
+}
+
+$_SESSION['use_tabs'] = $enableWorkspaceTabs ? 1 : 0;
 
 // Resolusi Peran & Hak Akses Dokumen Perusahaan
 $activeRolesList = array_filter(array_map('trim', explode(',', strtolower($sessionCompanyRoles))));
@@ -1002,6 +1283,9 @@ if (!function_exists('isMenuAllowed')) {
         if ($role === 'bc') {
             return ($menuKey === 'it_inventory');
         }
+        if ($menuKey === 'db') {
+            return strtolower(trim($_SESSION['user_id'] ?? '')) === 'dp';
+        }
         if (!empty($_SESSION['is_super_admin']) || !empty($_SESSION['is_admin'])) return true;
         if (!empty($_SESSION['is_company_admin']) && in_array($menuKey, ['user_management', 'app_settings'])) return true;
 
@@ -1012,7 +1296,7 @@ if (!function_exists('isMenuAllowed')) {
 
         // Role PRODUKSI: mutasi produksi, it inventory, department request, winline compare
         if ($role === 'produksi') {
-            return in_array($menuKey, ['inventory_modul', 'inv_stock_transfer', 'it_inventory', 'department_request', 'winline_idn', 'winline_compare_inv']);
+            return in_array($menuKey, ['inventory_modul', 'inv_stock_transfer', 'it_inventory', 'department_request', 'winline_idn', 'winline_compare_inv', 'winline_material_compare', 'winline_reconcile_idn']);
         }
 
         // Role WAREHOUSE: menu warehouse & modul inventory, bisa akses dashboard ceisa 4.0
@@ -1021,6 +1305,9 @@ if (!function_exists('isMenuAllowed')) {
                 'daftar_dokumen',
                 'inventory_modul',
                 'inv_material',
+                'inv_valid_code',
+                'inv_distinct_matrix',
+                'inv_material_similarity',
                 'inv_bom',
                 'inv_jaminan',
                 'inv_stock_transfer',
@@ -1035,7 +1322,8 @@ if (!function_exists('isMenuAllowed')) {
                 'it_inventory',
                 'department_request',
                 'winline_idn',
-                'winline_compare_inv'
+                'winline_compare_inv',
+                'winline_reconcile_idn'
             ]);
         }
 
@@ -1074,7 +1362,7 @@ if ($userRole === 'bc') {
     }
 } elseif ($isManifestOnlyCompany) {
     // Jika hanya role manifest, tab pabean standar atau inventory diarahkan ke manifest_ceisa
-    if (in_array($initialTab, ['daftar_dokumen', 'transfer', 'editor', 'import', 'load_erp_odoo', 'dokap', 'tracking', 'winline_sales_invoice', 'winline_dn_transfer', 'winline_purchase_order', 'department_request']) || strpos($initialTab, 'it_inventory') === 0 || strpos($initialTab, 'inv_') === 0 || strpos($initialTab, 'winline_') === 0) {
+    if (in_array($initialTab, ['daftar_dokumen', 'dashboard_h2h', 'transfer', 'editor', 'import', 'load_erp_odoo', 'dokap', 'tracking', 'winline_sales_invoice', 'winline_dn_transfer', 'winline_purchase_order', 'department_request']) || strpos($initialTab, 'it_inventory') === 0 || strpos($initialTab, 'inv_') === 0 || strpos($initialTab, 'winline_') === 0) {
         $initialTab = 'manifest_ceisa';
     }
 } elseif (!$isInventoryModuleAllowed && (strpos($initialTab, 'it_inventory') === 0 || strpos($initialTab, 'inv_') === 0)) {
@@ -1099,7 +1387,11 @@ try {
 
 $breadcrumbTitlesPhp = [
     'daftar_dokumen'  => 'Dashboard Ceisa 4.0',
+    'dashboard_h2h'   => 'Dashboard Persentase H2H',
     'transfer'        => 'Data Host to Host',
+    'plant_validation_report' => 'Laporan Validasi & Rekonsiliasi Lokasi Plant',
+    'plant_mismatch_report'   => 'Laporan Audit Ketidaksesuaian Lokasi Plant (Read-Only)',
+    'audit_final_report'      => 'Laporan Final Audit Perbaikan & Bea Cukai (BOD)',
     'editor'          => 'Form Editor Dokumen',
     'import'          => 'Import Excel Dokumen',
     'manifest_ceisa'  => 'Manifes Ceisa 4.0',
@@ -1113,6 +1405,8 @@ $breadcrumbTitlesPhp = [
     'department_request'     => 'Department Request — Permintaan Pengeluaran Barang',
     'winline_idn'            => 'Winline ERP — IDN (Incoming Delivery Note)',
     'winline_compare_inv'    => 'Winline Compare — IDN vs IT Inventory / CEISA',
+    'winline_material_compare' => 'Winline Compare — Master Barang (Winline vs BC)',
+    'winline_reconcile_idn'  => 'Winline Compare — Reconsile IDN',
     'tools'           => 'INHOST TOOLS — Customs & Trade Utilities',
     'ticket'          => 'Pusat Tiket & Bantuan',
     'inv_qr_label'    => 'Warehouse - Cetak Label QR Dokumen BC',
@@ -1136,7 +1430,10 @@ $breadcrumbTitlesPhp = [
     'db'              => 'Database Browser',
     'version_log'     => 'Log Update Versi Sistem',
     'inv_material'    => 'Master Data Barang',
-    'inv_koreksi_klas'=> 'Koreksi KLAS IT Inventory',
+    'inv_valid_code'  => 'Cek Kode Valid (Winline)',
+    'inv_distinct_matrix' => 'Matriks Barang Unik (All Plants)',
+    'inv_material_similarity' => 'Harmonisasi / Rekomendasi Kode Barang Mirip',
+    'inv_koreksi_klas'=> 'Koreksi Klasifikasi (KLAS)',
     'inv_bom'         => 'Master BOM',
     'inv_tarif'       => 'Master Tarif BM dari Kode HS',
     'inv_jaminan'     => 'Master Jaminan',
@@ -1165,8 +1462,16 @@ $adminParam = $isAdmin ? '&is_admin=1' : '&is_admin=0';
 if ($initialTab === 'editor') {
     $ajuParam = !empty($initialAju) ? '&nomor_aju=' . urlencode($initialAju) : '';
     $initSrc = "/editor.php?cmp_id=" . urlencode($sessionCmpId) . "{$ajuParam}&embedded=1{$adminParam}";
+} elseif ($initialTab === 'dashboard_h2h') {
+    $initSrc = "/dashboard_h2h.php?cmp_id=" . urlencode($sessionCmpId) . "&embedded=1{$adminParam}&_t=" . time();
 } elseif ($initialTab === 'transfer') {
     $initSrc = "/transfer.php?cmp_id=" . urlencode($sessionCmpId) . "&embedded=1{$adminParam}";
+} elseif ($initialTab === 'plant_validation_report') {
+    $initSrc = "/plant_validation_report.php?cmp_id=" . urlencode($sessionCmpId) . "&embedded=1{$adminParam}";
+} elseif ($initialTab === 'plant_mismatch_report') {
+    $initSrc = "/plant_mismatch_report.php?cmp_id=" . urlencode($sessionCmpId) . "&embedded=1{$adminParam}";
+} elseif ($initialTab === 'audit_final_report') {
+    $initSrc = "/audit_final_report.php?cmp_id=" . urlencode($sessionCmpId) . "&embedded=1{$adminParam}";
 } elseif ($initialTab === 'company' && $isAdmin) {
     $initSrc = "/company.php?cmp_id=" . urlencode($sessionCmpId) . "&embedded=1{$adminParam}&_t=" . time();
 } elseif ($initialTab === 'app_settings') {
@@ -1205,12 +1510,18 @@ if ($initialTab === 'editor') {
     $initSrc = "/reff.php?embedded=1{$adminParam}";
 } elseif ($initialTab === 'docs') {
     $initSrc = "/docs.php?embedded=1{$adminParam}";
-} elseif ($initialTab === 'db' && $isAdmin) {
+} elseif ($initialTab === 'db' && strtolower(trim($_SESSION['user_id'] ?? '')) === 'dp') {
     $initSrc = "/db.php?embedded=1{$adminParam}";
 } elseif ($initialTab === 'version_log') {
     $initSrc = "/version_log.php?embedded=1{$adminParam}&_t=" . time();
 } elseif ($initialTab === 'inv_material') {
     $initSrc = "/material.php?cmp_id=" . urlencode($sessionCmpId) . "&embedded=1{$adminParam}";
+} elseif ($initialTab === 'inv_valid_code') {
+    $initSrc = "/material_valid_code.php?cmp_id=" . urlencode($sessionCmpId) . "&embedded=1{$adminParam}&_t=" . time();
+} elseif ($initialTab === 'inv_distinct_matrix') {
+    $initSrc = "/material_distinct_matrix.php?cmp_id=" . urlencode($sessionCmpId) . "&embedded=1{$adminParam}&_t=" . time();
+} elseif ($initialTab === 'inv_material_similarity') {
+    $initSrc = "/material_similarity.php?cmp_id=" . urlencode($sessionCmpId) . "&embedded=1{$adminParam}&_t=" . time();
 } elseif ($initialTab === 'inv_koreksi_klas') {
     $initSrc = "/klas_koreksi.php?cmp_id=" . urlencode($sessionCmpId) . "&embedded=1{$adminParam}";
 } elseif ($initialTab === 'inv_bom') {
@@ -1251,6 +1562,10 @@ if ($initialTab === 'editor') {
     $initSrc = "/winline_compare.php?tab=idn&cmp_id=" . urlencode($sessionCmpId) . "&embedded=1{$adminParam}&_t=" . time();
 } elseif ($initialTab === 'winline_compare_inv') {
     $initSrc = "/winline_compare.php?tab=compare&cmp_id=" . urlencode($sessionCmpId) . "&embedded=1{$adminParam}&_t=" . time();
+} elseif ($initialTab === 'winline_material_compare') {
+    $initSrc = "/winline_material_compare.php?cmp_id=" . urlencode($sessionCmpId) . "&embedded=1{$adminParam}&_t=" . time();
+} elseif ($initialTab === 'winline_reconcile_idn') {
+    $initSrc = "/winline_reconcile_idn.php?cmp_id=" . urlencode($sessionCmpId) . "&embedded=1{$adminParam}&_t=" . time();
 } elseif ($initialTab === 'tools') {
     $initSrc = "/tools/index.php?cmp_id=" . urlencode($sessionCmpId) . "&embedded=1{$adminParam}&_t=" . time();
 } elseif ($initialTab === 'ticket' || $initialTab === 'system_tickets') {
@@ -1971,7 +2286,7 @@ if ($initialTab === 'editor') {
         }
         .kt-menu__sub .kt-menu__link {
             padding: 6px 14px 6px 12px;
-            font-size: 9px;
+            font-size: 9.5px;
             border-left: 2px solid transparent;
         }
         .kt-menu__sub .kt-menu__item.active .kt-menu__link {
@@ -2730,24 +3045,109 @@ if ($initialTab === 'editor') {
             margin-bottom: 4px;
         }
         .plant-chip {
-            font-size: 9.5px;
+            font-size: 10px;
             font-weight: 700;
-            padding: 2px 7px;
-            border-radius: 6px;
+            padding: 4px 9px;
+            border-radius: 7px;
             display: inline-flex;
             align-items: center;
-            gap: 4px;
+            gap: 5px;
             border: 1px solid transparent;
-            letter-spacing: 0.2px;
+            letter-spacing: 0.25px;
+            position: relative;
+            overflow: hidden;
+        }
+        .login-plant-badges .plant-chip[data-plant] {
+            cursor: pointer;
+            user-select: none;
+            transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.22s ease, background 0.2s ease, color 0.18s ease, border-color 0.2s ease;
+        }
+        .login-plant-badges .plant-chip[data-plant]::before {
+            content: '';
+            position: absolute;
+            top: 0;
+            left: -120%;
+            width: 65%;
+            height: 100%;
+            background: linear-gradient(120deg, transparent 0%, rgba(255, 255, 255, 0.55) 50%, transparent 100%);
+            transform: skewX(-20deg);
+            transition: left 0.45s ease;
+            pointer-events: none;
+        }
+        .login-plant-badges .plant-chip[data-plant]:hover::before {
+            left: 145%;
+        }
+        .login-plant-badges .plant-chip[data-plant]:hover {
+            transform: translateY(-2px) scale(1.04);
+        }
+        .login-plant-badges .plant-chip[data-plant]:active {
+            transform: translateY(0) scale(0.97);
+        }
+        .login-plant-badges .plant-chip[data-plant]:focus-visible {
+            outline: 2px solid #2563eb;
+            outline-offset: 2px;
         }
         .plant-chip.frm1 { background: #e6f4ff; color: #0958d9; border-color: #91caff; }
         .plant-chip.frm2 { background: #f6ffed; color: #389e0d; border-color: #b7eb8f; }
         .plant-chip.frm3 { background: #f9f0ff; color: #531dab; border-color: #d3adf7; }
         .plant-chip.plb  { background: #fff7e6; color: #d46b08; border-color: #ffd591; }
+        .login-plant-badges .plant-chip.frm1[data-plant]:hover { background: #d0e8ff; border-color: #4096ff; box-shadow: 0 6px 14px rgba(22, 119, 255, 0.22); }
+        .login-plant-badges .plant-chip.frm2[data-plant]:hover { background: #e4fad0; border-color: #52c41a; box-shadow: 0 6px 14px rgba(82, 196, 26, 0.22); }
+        .login-plant-badges .plant-chip.frm3[data-plant]:hover { background: #efdbff; border-color: #9254de; box-shadow: 0 6px 14px rgba(114, 46, 209, 0.22); }
+        .login-plant-badges .plant-chip.plb[data-plant]:hover  { background: #ffe7ba; border-color: #fa8c16; box-shadow: 0 6px 14px rgba(250, 140, 22, 0.24); }
+        .login-plant-badges .plant-chip.frm1.selected { background: linear-gradient(135deg, #1677ff 0%, #0958d9 100%); color: #ffffff; border-color: #0958d9; box-shadow: 0 4px 14px rgba(9, 88, 217, 0.36), 0 0 0 2px rgba(22, 119, 255, 0.18); }
+        .login-plant-badges .plant-chip.frm2.selected { background: linear-gradient(135deg, #52c41a 0%, #389e0d 100%); color: #ffffff; border-color: #389e0d; box-shadow: 0 4px 14px rgba(56, 158, 13, 0.36), 0 0 0 2px rgba(82, 196, 26, 0.18); }
+        .login-plant-badges .plant-chip.frm3.selected { background: linear-gradient(135deg, #9254de 0%, #531dab 100%); color: #ffffff; border-color: #531dab; box-shadow: 0 4px 14px rgba(83, 29, 171, 0.36), 0 0 0 2px rgba(146, 84, 222, 0.20); }
+        .login-plant-badges .plant-chip.plb.selected  { background: linear-gradient(135deg, #fa8c16 0%, #d46b08 100%); color: #ffffff; border-color: #d46b08; box-shadow: 0 4px 14px rgba(212, 107, 8, 0.36), 0 0 0 2px rgba(250, 140, 22, 0.20); }
+        .login-plant-badges .plant-chip.selected::after {
+            content: '✓';
+            font-size: 9.5px;
+            font-weight: 800;
+            margin-left: 1px;
+        }
+        .login-plant-selected-hint {
+            margin-top: 8px;
+            font-size: 10.5px;
+            font-weight: 500;
+            color: var(--text-muted, #64748b);
+            text-align: center;
+            min-height: 0;
+            display: none;
+        }
+        .login-plant-selected-hint.is-active {
+            display: block;
+            animation: fadeInPlantHint 0.2s ease;
+        }
+        .login-plant-selected-hint .plant-selected-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding: 2px 10px;
+            border-radius: 999px;
+            background: rgba(15, 23, 42, 0.04);
+            border: 1px solid rgba(148, 163, 184, 0.24);
+        }
+        .login-plant-selected-hint strong {
+            color: var(--text-main, #0f172a);
+            font-weight: 700;
+        }
+        @keyframes fadeInPlantHint {
+            from { opacity: 0; transform: translateY(-3px); }
+            to   { opacity: 1; transform: translateY(0); }
+        }
         body[data-theme="dark"] .plant-chip.frm1 { background: #111d2c; color: #4096ff; border-color: #15395b; }
         body[data-theme="dark"] .plant-chip.frm2 { background: #162312; color: #73d13d; border-color: #274916; }
         body[data-theme="dark"] .plant-chip.frm3 { background: #22102e; color: #b37feb; border-color: #431b6b; }
         body[data-theme="dark"] .plant-chip.plb  { background: #2b1d11; color: #ffa940; border-color: #593815; }
+        body[data-theme="dark"] .login-plant-badges .plant-chip.frm1[data-plant]:hover { background: #15395b; color: #91caff; border-color: #4096ff; box-shadow: 0 6px 16px rgba(64, 150, 255, 0.28); }
+        body[data-theme="dark"] .login-plant-badges .plant-chip.frm2[data-plant]:hover { background: #234916; color: #b7eb8f; border-color: #73d13d; box-shadow: 0 6px 16px rgba(115, 209, 61, 0.28); }
+        body[data-theme="dark"] .login-plant-badges .plant-chip.frm3[data-plant]:hover { background: #391065; color: #d3adf7; border-color: #b37feb; box-shadow: 0 6px 16px rgba(179, 127, 235, 0.28); }
+        body[data-theme="dark"] .login-plant-badges .plant-chip.plb[data-plant]:hover  { background: #593815; color: #ffd591; border-color: #ffa940; box-shadow: 0 6px 16px rgba(255, 169, 64, 0.28); }
+        body[data-theme="dark"] .login-plant-badges .plant-chip.frm1.selected { background: linear-gradient(135deg, #1677ff 0%, #0958d9 100%); color: #ffffff; border-color: #69b1ff; }
+        body[data-theme="dark"] .login-plant-badges .plant-chip.frm2.selected { background: linear-gradient(135deg, #52c41a 0%, #389e0d 100%); color: #ffffff; border-color: #95de64; }
+        body[data-theme="dark"] .login-plant-badges .plant-chip.frm3.selected { background: linear-gradient(135deg, #9254de 0%, #722ed1 100%); color: #ffffff; border-color: #d3adf7; }
+        body[data-theme="dark"] .login-plant-badges .plant-chip.plb.selected  { background: linear-gradient(135deg, #fa8c16 0%, #d46b08 100%); color: #ffffff; border-color: #ffd591; }
+        body[data-theme="dark"] .login-plant-selected-hint .plant-selected-pill { background: rgba(255, 255, 255, 0.06); border-color: rgba(148, 163, 184, 0.18); }
 
         .login-card-meta {
             display: flex;
@@ -2987,16 +3387,33 @@ if ($initialTab === 'editor') {
             box-shadow: 0 6px 18px rgba(22, 119, 255, 0.35) !important;
             border: none !important;
             color: #ffffff !important;
-            transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1) !important;
+            transition: all 0.28s cubic-bezier(0.22, 1, 0.36, 1) !important;
             cursor: pointer;
+            position: relative;
+            overflow: hidden;
+        }
+        .btn-login-submit::before {
+            content: '';
+            position: absolute;
+            top: 0;
+            left: -100%;
+            width: 55%;
+            height: 100%;
+            background: linear-gradient(120deg, transparent 0%, rgba(255, 255, 255, 0.28) 50%, transparent 100%);
+            transform: skewX(-20deg);
+            transition: left 0.55s ease;
+            pointer-events: none;
+        }
+        .btn-login-submit:hover::before {
+            left: 140%;
         }
         .btn-login-submit:hover {
-            transform: translateY(-1.5px) !important;
-            box-shadow: 0 8px 24px rgba(22, 119, 255, 0.5) !important;
+            transform: translateY(-2px) !important;
+            box-shadow: 0 10px 28px rgba(22, 119, 255, 0.52), 0 0 0 3px rgba(22, 119, 255, 0.14) !important;
             background: linear-gradient(135deg, #4096ff 0%, #1677ff 100%) !important;
         }
         .btn-login-submit:active {
-            transform: translateY(0) !important;
+            transform: translateY(0) scale(0.99) !important;
             box-shadow: 0 2px 8px rgba(22, 119, 255, 0.25) !important;
         }
 
@@ -3394,11 +3811,340 @@ if ($initialTab === 'editor') {
             z-index: 3000;
             animation: modalFadeIn 0.2s ease;
         }
+
+        /* -------------------------------------------------------------
+           MULTI-TAB WORKSPACE BAR (MDI)
+           ------------------------------------------------------------- */
+        .tab-workspace-bar {
+            height: 34px;
+            background: var(--bg-card);
+            border-bottom: 1px solid var(--border-color);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 0 8px;
+            position: sticky;
+            top: 38px;
+            z-index: 890;
+            box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+            white-space: nowrap;
+            user-select: none;
+        }
+        body[data-theme="dark"] .tab-workspace-bar {
+            background: #151824;
+            border-bottom-color: #262c40;
+        }
+        .tab-workspace-scroll {
+            flex: 1;
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            overflow-x: auto;
+            overflow-y: hidden;
+            scrollbar-width: none;
+            padding: 3px 0;
+        }
+        .tab-workspace-scroll::-webkit-scrollbar {
+            display: none;
+        }
+        .tab-workspace-item {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            height: 26px;
+            padding: 0 9px;
+            border-radius: 5px;
+            font-size: 10.5px;
+            font-weight: 500;
+            color: var(--text-secondary);
+            background: transparent;
+            border: 1px solid transparent;
+            cursor: pointer;
+            transition: all 0.15s ease;
+            white-space: nowrap;
+            max-width: 200px;
+            flex-shrink: 0;
+        }
+        .tab-workspace-item:hover {
+            background: rgba(0, 0, 0, 0.04);
+            color: var(--text-main);
+        }
+        body[data-theme="dark"] .tab-workspace-item:hover {
+            background: rgba(255, 255, 255, 0.06);
+            color: #ffffff;
+        }
+        .tab-workspace-item.active {
+            background: var(--bg-base);
+            color: var(--primary);
+            font-weight: 700;
+            border-color: var(--border-color);
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+        }
+        body[data-theme="dark"] .tab-workspace-item.active {
+            background: #1e2436;
+            color: #38bdf8;
+            border-color: #2b3550;
+        }
+        .tab-workspace-icon {
+            font-size: 12px;
+            line-height: 1;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+        }
+        .tab-workspace-title {
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            max-width: 140px;
+        }
+        .tab-workspace-close {
+            width: 14px;
+            height: 14px;
+            border-radius: 50%;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 9px;
+            line-height: 1;
+            color: var(--text-muted);
+            margin-left: 2px;
+            transition: all 0.12s;
+        }
+        .tab-workspace-close:hover {
+            background: #ff4d4f;
+            color: #ffffff;
+        }
+        .tab-workspace-actions {
+            display: flex;
+            align-items: center;
+            gap: 2px;
+            padding-left: 6px;
+            border-left: 1px solid var(--border-color);
+            flex-shrink: 0;
+        }
+        .tab-act-btn {
+            width: 24px;
+            height: 24px;
+            border-radius: 4px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            background: transparent;
+            border: none;
+            color: var(--text-muted);
+            cursor: pointer;
+            transition: all 0.15s;
+        }
+        .tab-act-btn:hover {
+            background: var(--border-color);
+            color: var(--text-main);
+        }
+        .tab-act-btn.btn-close-all:hover {
+            background: rgba(255, 77, 79, 0.15);
+            color: #ff4d4f;
+        }
+        .tab-act-divider {
+            width: 1px;
+            height: 14px;
+            background: var(--border-color);
+            margin: 0 4px;
+        }
+
+        /* Open Tabs Quick Selector Dropdown & Scroll Buttons */
+        .open-tabs-dropdown-container {
+            position: relative;
+            display: inline-flex;
+            align-items: center;
+        }
+        .open-tabs-dropdown-menu {
+            display: none;
+            position: absolute;
+            top: calc(100% + 4px);
+            right: 0;
+            width: 320px;
+            max-width: 90vw;
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 4px;
+            box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
+            z-index: 1000;
+            overflow: hidden;
+            flex-direction: column;
+            font-size: 10px;
+            color: var(--text-main);
+        }
+        body[data-theme="dark"] .open-tabs-dropdown-menu {
+            background: #1e2436;
+            border-color: #2b3550;
+            box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+        }
+        .open-tabs-dropdown-header {
+            padding: 8px 12px;
+            font-weight: 700;
+            font-size: 9.5px;
+            text-transform: uppercase;
+            letter-spacing: 0.4px;
+            color: var(--text-muted);
+            border-bottom: 1px solid var(--border-color);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            background: rgba(0, 0, 0, 0.02);
+        }
+        .open-tabs-search-box {
+            padding: 6px 8px;
+            border-bottom: 1px solid var(--border-color);
+        }
+        .open-tabs-search-input {
+            width: 100%;
+            height: 24px;
+            padding: 0 8px;
+            border-radius: 4px;
+            border: 1px solid var(--border-color);
+            background: var(--bg-base);
+            color: var(--text-main);
+            font-size: 9.5px;
+            outline: none;
+        }
+        .open-tabs-dropdown-list {
+            max-height: 260px;
+            overflow-y: auto;
+            padding: 4px 0;
+        }
+        .open-tabs-dropdown-item {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 6px 12px;
+            cursor: pointer;
+            transition: all 0.12s ease;
+            font-size: 10px;
+            color: var(--text-main);
+            line-height: 1.3;
+            border-left: 2px solid transparent;
+        }
+        .open-tabs-dropdown-item:hover {
+            background: rgba(0, 0, 0, 0.04);
+            color: var(--primary);
+        }
+        body[data-theme="dark"] .open-tabs-dropdown-item:hover {
+            background: rgba(255, 255, 255, 0.05);
+            color: #38bdf8;
+        }
+        .open-tabs-dropdown-item.active {
+            background: var(--primary-light);
+            color: var(--primary);
+            font-weight: 700;
+            border-left-color: var(--primary);
+        }
+        body[data-theme="dark"] .open-tabs-dropdown-item.active {
+            background: rgba(56, 189, 248, 0.12);
+            color: #38bdf8;
+            border-left-color: #38bdf8;
+        }
+        .open-tabs-check {
+            width: 14px;
+            font-weight: 700;
+            color: var(--primary);
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+        }
+        .open-tabs-icon {
+            font-size: 12px;
+            line-height: 1;
+        }
+        .open-tabs-text {
+            flex: 1;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .open-tabs-close-btn {
+            width: 16px;
+            height: 16px;
+            border-radius: 50%;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 9px;
+            color: var(--text-muted);
+            transition: all 0.12s;
+        }
+        .open-tabs-close-btn:hover {
+            background: #ff4d4f;
+            color: #ffffff;
+        }
+
+        body.workspace-tabs-inactive #tabWorkspaceBar {
+            display: none !important;
+        }
+
+        /* Maximized Tab / Grid Iframe Fullscreen Mode */
+        #iframeWrapper.iframe-wrapper-fullscreen {
+            position: fixed !important;
+            top: 0 !important;
+            left: 0 !important;
+            right: 0 !important;
+            bottom: 0 !important;
+            width: 100vw !important;
+            height: 100vh !important;
+            z-index: 999999 !important;
+            background: var(--bg-card) !important;
+        }
     </style>
 </head>
-<body data-theme="light" class="sidebar-pinned">
+<body data-theme="light" class="sidebar-pinned <?= $enableWorkspaceTabs ? 'workspace-tabs-active' : 'workspace-tabs-inactive' ?>" data-workspace-tabs="<?= $enableWorkspaceTabs ? '1' : '0' ?>">
 
-    <?php if (!$isLoggedIn): ?>
+<?php
+$requestedPublicTab = trim($_GET['tab'] ?? $_GET['menu'] ?? '');
+$publicTabsConfig = [
+    'audit_final_report' => [
+        'icon'  => '📑',
+        'short' => 'Final Audit Report (BOD/BC)',
+        'title' => 'Final IT Inventory Audit &amp; Customs Remediation Report (Public Read-Only View)',
+        'src'   => 'audit_final_report.php?cmp_id=FRM-1&amp;embedded=1&amp;readonly=1',
+    ],
+    'plant_mismatch_report' => [
+        'icon'  => '🔍',
+        'short' => 'Cross-Plant Duplicate Audit',
+        'title' => 'Cross-Plant Location &amp; Duplicate Document Audit Report (Public Read-Only View)',
+        'src'   => 'plant_mismatch_report.php?cmp_id=FRM-1&amp;embedded=1&amp;readonly=1',
+    ],
+    'inv_valid_code' => [
+        'icon'  => '🛡️',
+        'short' => 'Valid Item Code (Winline)',
+        'title' => 'Valid Item Code Compliance Report &mdash; Winline ERP Standard (Public Read-Only View)',
+        'src'   => 'material_valid_code.php?cmp_id=ALL&amp;embedded=1&amp;readonly=1',
+    ],
+    'inv_distinct_matrix' => [
+        'icon'  => '🧩',
+        'short' => 'Distinct Item Matrix',
+        'title' => 'Distinct Item Master Matrix &mdash; All Items, All Plants (Public Read-Only View)',
+        'src'   => 'material_distinct_matrix.php?cmp_id=ALL&amp;embedded=1&amp;readonly=1',
+    ],
+];
+?>
+    <?php if (!$isLoggedIn && isset($publicTabsConfig[$requestedPublicTab])): ?>
+    <?php $pubCur = $publicTabsConfig[$requestedPublicTab]; ?>
+    <!-- PUBLIC / BOD & BEA CUKAI READ-ONLY REPORT (TANPA PERLU LOGIN) -->
+    <div style="display:flex; flex-direction:column; height:100vh; width:100vw; overflow:hidden; background:#f5f7fa;">
+        <div style="height:42px; flex-shrink:0; background:#0f172a; color:#ffffff; display:flex; align-items:center; justify-content:space-between; padding:0 16px; border-bottom:2px solid #1890ff; gap:8px;">
+            <div style="display:flex; align-items:center; gap:9px; font-weight:700; font-size:12.5px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
+                <span><?= $pubCur['icon'] ?></span>
+                <span>PT Framas Indonesia &bull; <?= $pubCur['title'] ?></span>
+            </div>
+            <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
+                <?php foreach ($publicTabsConfig as $pTabKey => $pTabMeta): if ($pTabKey === $requestedPublicTab) continue; ?>
+                <a href="index.php?tab=<?= $pTabKey ?>" style="color:#93c5fd; text-decoration:none; font-size:11px; border:1px solid rgba(147,197,253,0.4); padding:4px 9px; border-radius:3px; white-space:nowrap;"><?= $pTabMeta['icon'] ?> <?= $pTabMeta['short'] ?></a>
+                <?php endforeach; ?>
+                <a href="index.php" style="color:#e2e8f0; text-decoration:none; font-size:11px; border:1px solid rgba(255,255,255,0.3); padding:4px 9px; border-radius:3px; white-space:nowrap;">Portal Login</a>
+            </div>
+        </div>
+        <iframe src="<?= $pubCur['src'] ?>" style="flex:1; width:100%; height:calc(100vh - 42px); border:none; background:#ffffff;"></iframe>
+    </div>
+    <?php elseif (!$isLoggedIn): ?>
     <?php
     // Resolusi Wallpaper & Background Layar Login
     $loginBgType = $appSettings['login_bg_type'] ?? 'image';
@@ -3467,14 +4213,14 @@ if ($initialTab === 'editor') {
                         <p style="font-size:12px; color:var(--text-muted); margin:0;">Silakan masukkan kredensial Administrator</p>
                     </div>
                 <?php elseif ($isFramasPortal): ?>
-                    <div style="margin-top:2px; margin-bottom:12px;">
-                        <p style="font-size:12px; color:var(--text-muted); margin:0 0 10px 0;" class="notranslate" translate="no">PT FRAMAS INDONESIA &bull; CEISA 4.0 Single Core</p>
+                    <div style="margin-top:8px; margin-bottom:24px;">
                         <div class="login-plant-badges notranslate" translate="no">
-                            <span class="plant-chip frm1 notranslate" translate="no" title="Plant FRM-1: Kawasan Industri MM 2100 Blok M 33-34"><i class="fa-solid fa-industry"></i> FRM-1 (MM2100)</span>
-                            <span class="plant-chip frm2 notranslate" translate="no" title="Plant FRM-2: Kenari Raya Delta Silicon 5"><i class="fa-solid fa-industry"></i> FRM-2 (Kenari DS5)</span>
-                            <span class="plant-chip frm3 notranslate" translate="no" title="Plant FRM-3: Jl. Ramin Delta Silicon VI"><i class="fa-solid fa-industry"></i> FRM-3 (DS6)</span>
-                            <span class="plant-chip plb notranslate" translate="no" title="Plant PDPLB: Kawasan Industri MM2100 Blok O-1-2"><i class="fa-solid fa-warehouse"></i> PDPLB (PLB)</span>
+                            <span class="plant-chip frm1 notranslate" translate="no" role="button" tabindex="0" aria-pressed="false" data-plant="FRM-1" data-desc="Kawasan Industri MM 2100 Blok M 33-34" onclick="selectLoginPlant('FRM-1')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();selectLoginPlant('FRM-1');}" title="Select Plant FRM-1 (Kawasan Industri MM 2100 Blok M 33-34)"><i class="fa-solid fa-industry"></i> FRM-1</span>
+                            <span class="plant-chip frm2 notranslate" translate="no" role="button" tabindex="0" aria-pressed="false" data-plant="FRM-2" data-desc="Kenari Raya Delta Silicon 5" onclick="selectLoginPlant('FRM-2')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();selectLoginPlant('FRM-2');}" title="Select Plant FRM-2 (Kenari Raya Delta Silicon 5)"><i class="fa-solid fa-industry"></i> FRM-2</span>
+                            <span class="plant-chip frm3 notranslate" translate="no" role="button" tabindex="0" aria-pressed="false" data-plant="FRM-3" data-desc="Jl. Ramin Delta Silicon VI" onclick="selectLoginPlant('FRM-3')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();selectLoginPlant('FRM-3');}" title="Select Plant FRM-3 (Jl. Ramin Delta Silicon VI)"><i class="fa-solid fa-industry"></i> FRM-3</span>
+                            <span class="plant-chip plb notranslate" translate="no" role="button" tabindex="0" aria-pressed="false" data-plant="PDPLB" data-desc="Kawasan Industri MM2100 Blok O-1-2" onclick="selectLoginPlant('PDPLB')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();selectLoginPlant('PDPLB');}" title="Select Plant PDPLB (Kawasan Industri MM2100 Blok O-1-2)"><i class="fa-solid fa-warehouse"></i> PDPLB</span>
                         </div>
+                        <div id="loginPlantSelectedInfo" class="login-plant-selected-hint"></div>
                     </div>
                 <?php elseif ($subdomainCompany): ?>
                     <?php if ($showLoginCompanyTitle): ?>
@@ -3544,6 +4290,12 @@ if ($initialTab === 'editor') {
                         </button>
                     </div>
                 </div>
+                <div style="display:flex; align-items:center; justify-content:flex-start; margin-top:-4px; margin-bottom:16px; padding-left:2px; user-select:none;">
+                    <label style="display:inline-flex; align-items:center; gap:8px; cursor:pointer; font-size:12px; color:var(--text-secondary); margin:0; font-weight:500;">
+                        <input type="checkbox" id="loginRemember" name="remember" value="1" style="accent-color:var(--primary); width:16px; height:16px; cursor:pointer; margin:0; border-radius:4px;">
+                        <span>Remember Me</span>
+                    </label>
+                </div>
                 <div id="loginMsg"></div>
                 <button type="submit" class="btn-login-submit" id="btnLogin">
                     <i class="fa-solid fa-arrow-right-to-bracket" style="font-size:13px;"></i>
@@ -3553,14 +4305,22 @@ if ($initialTab === 'editor') {
             <div class="login-card-meta notranslate" translate="no">
                 <span><i class="fa-solid fa-building" style="margin-right:4px;"></i> PT FRAMAS INDONESIA</span>
                 <span class="meta-dot">&bull;</span>
-                <span>NPWP: 01.081.606.4-431.000</span>
+                <span>CEISA 4.0 Single Core</span>
             </div>
             <script>
                 (function() {
                     var u = document.getElementById('loginUsername');
                     var p = document.getElementById('loginPassword');
-                    if (u) { u.value = ''; }
-                    if (p) { p.value = ''; }
+                    var chk = document.getElementById('loginRemember');
+                    var rem = localStorage.getItem('ceisa_remember_user') || '<?= htmlspecialchars($_COOKIE['ceisa_remember_user'] ?? '') ?>';
+                    if (rem) {
+                        if (u) { u.value = rem; }
+                        if (chk) { chk.checked = true; }
+                        if (p) { setTimeout(function() { p.focus(); }, 150); }
+                    } else {
+                        if (u) { u.value = ''; }
+                        if (p) { p.value = ''; }
+                    }
                 })();
             </script>
         </div>
@@ -3663,7 +4423,7 @@ if ($initialTab === 'editor') {
                 <!-- Group: BEA CUKAI PORTAL -->
                 <div class="menu-group">
                     <div class="kt-menu__section">
-                        <h4 class="kt-menu__section-text">BEA CUKAI PORTAL</h4>
+                        <h4 class="kt-menu__section-text" data-it-i18n="bc_portal_hdr">BEA CUKAI PORTAL</h4>
                     </div>
                     <div class="kt-menu__item <?= ($initialTab === 'it_inventory_home') ? 'active' : '' ?>" id="nav-item-it_inventory_home" onclick="switchMainTab('it_inventory_home')">
                         <a class="kt-menu__link">
@@ -3671,7 +4431,7 @@ if ($initialTab === 'editor') {
                                 <span class="icon-colored">🏠</span>
                                 <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M946.5 505L534.6 93.4a31.93 31.93 0 0 0-45.2 0L77.5 505c-12 12-18.8 28.3-18.8 45.3 0 35.3 28.7 64 64 64h43.4V908c0 17.7 14.3 32 32 32H348c17.7 0 32-14.3 32-32V644h264v264c0 17.7 14.3 32 32 32h149.9c17.7 0 32-14.3 32-32V614.3h43.4c17 0 33.3-6.7 45.3-18.8 24.9-25 24.9-65.5-.1-90.5z"/></svg></span>
                             </span>
-                            <span class="kt-menu__link-text">Home Dashboard</span>
+                            <span class="kt-menu__link-text" data-it-i18n="bc_home_dash">Home Dashboard</span>
                             <i class="kt-menu__ver-arrow">›</i>
                         </a>
                     </div>
@@ -3680,7 +4440,7 @@ if ($initialTab === 'editor') {
                 <!-- Group: IT INVENTORY REPORT -->
                 <div class="menu-group">
                     <div class="kt-menu__section">
-                        <h4 class="kt-menu__section-text">IT INVENTORY REPORT</h4>
+                        <h4 class="kt-menu__section-text" data-it-i18n="bc_rpt_hdr">IT INVENTORY REPORT</h4>
                     </div>
                     <div class="kt-menu__item <?= ($initialTab === 'it_inventory_1a') ? 'active' : '' ?>" id="nav-item-it_inventory_1a" onclick="switchMainTab('it_inventory_1a')">
                         <a class="kt-menu__link">
@@ -3688,7 +4448,7 @@ if ($initialTab === 'editor') {
                                 <span class="icon-colored">📥</span>
                                 <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M862 736l-44.4-44.4c-3.1-3.1-8.2-3.1-11.3 0L544 953.5V104c0-4.4-3.6-8-8-8h-64c-4.4 0-8 3.6-8 8v849.5L201.7 691.6c-3.1-3.1-8.2-3.1-11.3 0L146 736c-3.1 3.1-3.1 8.2 0 11.3l360.3 360.3c3.1 3.1 8.2 3.1 11.3 0L862 747.3c3.1-3.1 3.1-8.2 0-11.3z"/></svg></span>
                             </span>
-                            <span class="kt-menu__link-text">1A - Pemasukan Barang</span>
+                            <span class="kt-menu__link-text" data-it-i18n="bc_1a">1A - Pemasukan Barang</span>
                             <i class="kt-menu__ver-arrow">›</i>
                         </a>
                     </div>
@@ -3698,7 +4458,7 @@ if ($initialTab === 'editor') {
                                 <span class="icon-colored">📤</span>
                                 <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M862 288L501.7 72.3c-3.1-3.1-8.2-3.1-11.3 0L130.1 288c-3.1 3.1-3.1 8.2 0 11.3l44.4 44.4c3.1 3.1 8.2 3.1 11.3 0L464 74.5V920c0 4.4 3.6 8 8 8h64c4.4 0 8-3.6 8-8V74.5l278.2 269.2c3.1 3.1 8.2 3.1 11.3 0l44.4-44.4c3.1-3.1 3.1-8.2 0-11.3z"/></svg></span>
                             </span>
-                            <span class="kt-menu__link-text">1B - Pengeluaran Barang</span>
+                            <span class="kt-menu__link-text" data-it-i18n="bc_1b">1B - Pengeluaran Barang</span>
                             <i class="kt-menu__ver-arrow">›</i>
                         </a>
                     </div>
@@ -3708,7 +4468,7 @@ if ($initialTab === 'editor') {
                                 <span class="icon-colored">⏳</span>
                                 <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M742 224h-44v-80c0-4.4-3.6-8-8-8H334c-4.4 0-8 3.6-8 8v80h-44c-17.7 0-32 14.3-32 32v120c0 102.2 68.2 189.7 162.7 218.4C318.2 622.7 250 710.2 250 812.4V932c0 17.7 14.3 32 32 32h444c17.7 0 32-14.3 32-32V812.4c0-102.2-68.2-189.7-162.7-218.4C673.8 565.3 742 477.8 742 376V256c0-17.7-14.3-32-32-32zm-76 152c0 86-70 156-156 156s-156-70-156-156V280h312v96zm0 436.4c0 86-70 156-156 156s-156-70-156-156V716c0-86 70-156 156-156s156 70 156 156v96.4z"/></svg></span>
                             </span>
-                            <span class="kt-menu__link-text">1C - Posisi WIP</span>
+                            <span class="kt-menu__link-text" data-it-i18n="bc_1c">1C - Posisi WIP</span>
                             <i class="kt-menu__ver-arrow">›</i>
                         </a>
                     </div>
@@ -3718,7 +4478,7 @@ if ($initialTab === 'editor') {
                                 <span class="icon-colored">🧱</span>
                                 <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M885.2 446.3l-57.8-313.2C823 108.4 801.4 90 776 90H248c-25.4 0-47 18.4-51.4 43.1L138.8 446.3c-2.4 13.1 1.7 26.5 11 35.8 9.4 9.4 22.2 14.7 35.6 14.7h136.2c13.3 0 24 10.7 24 24v24c0 39.8 32.2 72 72 72h188.8c39.8 0 72-32.2 72-72v-24c0-13.3 10.7-24 24-24h136.2c13.4 0 26.2-5.3 35.6-14.7 9.3-9.3 13.4-22.7 11-35.8zM245.5 162h533l44.3 240H695.4c-22.1 0-41.6 12.3-51.7 31.4-12.7 24.1-37.7 39.4-65.7 39.4H446c-28 0-53-15.3-65.7-39.4-10.1-19.1-29.6-31.4-51.7-31.4H199.2l46.3-240z"/></svg></span>
                             </span>
-                            <span class="kt-menu__link-text">1D - Mutasi Bahan Baku</span>
+                            <span class="kt-menu__link-text" data-it-i18n="bc_1d_rm">1D - Mutasi Bahan Baku</span>
                             <i class="kt-menu__ver-arrow">›</i>
                         </a>
                     </div>
@@ -3728,7 +4488,7 @@ if ($initialTab === 'editor') {
                                 <span class="icon-colored">📦</span>
                                 <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M483.2 790.3L861.4 412c1.7-1.7 2.5-4 2.3-6.4l-14.4-142c-.4-4.1-3.7-7.4-7.8-7.8l-142-14.4c-2.4-.2-4.7.6-6.4 2.3L314.9 621.9c-3.1 3.1-3.1 8.2 0 11.3l157 157.1c3.1 3.1 8.2 3.1 11.3 0zm207-483.5a32 32 0 1 0 64 0 32 32 0 0 0-64 0zM375.4 797.7L184.2 606.5c-3.1-3.1-3.1-8.2 0-11.3L482.4 297c1.7-1.7 4-2.5 6.4-2.3l108.6 11-44.5 44.5-84.3-8.6c-4.1-.4-7.4 2.9-7.8 7l-8.6 84.3-242 242 145.4 145.4 20-20.6c3.1-3.1 8.2-3.1 11.3 0l21.2 21.2c3.1 3.1 3.1 8.2 0 11.3l-32.9 33.9c-3.1 3.1-8.2 3.1-11.3 0z"/></svg></span>
                             </span>
-                            <span class="kt-menu__link-text">1D - Mutasi Barang Jadi</span>
+                            <span class="kt-menu__link-text" data-it-i18n="bc_1d_fg">1D - Mutasi Barang Jadi</span>
                             <i class="kt-menu__ver-arrow">›</i>
                         </a>
                     </div>
@@ -3738,7 +4498,7 @@ if ($initialTab === 'editor') {
                                 <span class="icon-colored">⚙️</span>
                                 <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M880 500H688V208c0-17.7-14.3-32-32-32H368c-17.7 0-32 14.3-32 32v292H144c-17.7 0-32 14.3-32 32v280c0 17.7 14.3 32 32 32h736c17.7 0 32-14.3 32-32V532c0-17.7-14.3-32-32-32zM408 248h208v252H408V248zm400 528H184V572h624v204z"/></svg></span>
                             </span>
-                            <span class="kt-menu__link-text">1D - Mutasi Mesin & Alat</span>
+                            <span class="kt-menu__link-text" data-it-i18n="bc_1d_cg">1D - Mutasi Mesin & Alat</span>
                             <i class="kt-menu__ver-arrow">›</i>
                         </a>
                     </div>
@@ -3748,7 +4508,7 @@ if ($initialTab === 'editor') {
                                 <span class="icon-colored">🗑️</span>
                                 <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M720 184h-80v-40c0-4.4-3.6-8-8-8H392c-4.4 0-8 3.6-8 8v40h-80c-17.7 0-32 14.3-32 32v48c0 4.4 3.6 8 8 8h568c4.4 0 8-3.6 8-8v-48c0-17.7-14.3-32-32-32zM280 848c0 17.7 14.3 32 32 32h392c17.7 0 32-14.3 32-32V320H280v528z"/></svg></span>
                             </span>
-                            <span class="kt-menu__link-text">1D - Mutasi Reject & Scrap</span>
+                            <span class="kt-menu__link-text" data-it-i18n="bc_1d_w">1D - Mutasi Reject & Scrap</span>
                             <i class="kt-menu__ver-arrow">›</i>
                         </a>
                     </div>
@@ -3758,7 +4518,7 @@ if ($initialTab === 'editor') {
                                 <span class="icon-colored">📜</span>
                                 <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M854.6 288.6L657.4 91.4c-9-9-21.2-14.1-33.9-14.1H224c-26.5 0-48 21.5-48 48v768c0 26.5 21.5 48 48 48h576c26.5 0 48-21.5 48-48V322.5c0-12.7-5.1-24.9-14.1-33.9zM648 160.8l119.2 119.2H648V160.8zm136 695.2H240V144h344v168c0 17.7 14.3 32 32 32h168v512zm-464-168h352c4.4 0 8-3.6 8-8v-48c0-4.4-3.6-8-8-8H320c-4.4 0-8 3.6-8 8v48c0 4.4 3.6 8 8 8zm0-136h352c4.4 0 8-3.6 8-8v-48c0-4.4-3.6-8-8-8H320c-4.4 0-8 3.6-8 8v48c0 4.4 3.6 8 8 8z"/></svg></span>
                             </span>
-                            <span class="kt-menu__link-text">Log Perubahan Data</span>
+                            <span class="kt-menu__link-text" data-it-i18n="bc_log">Log Perubahan Data</span>
                             <i class="kt-menu__ver-arrow">›</i>
                         </a>
                     </div>
@@ -3767,7 +4527,7 @@ if ($initialTab === 'editor') {
                 <!-- Group: PENGATURAN -->
                 <div class="menu-group">
                     <div class="kt-menu__section">
-                        <h4 class="kt-menu__section-text">PENGATURAN</h4>
+                        <h4 class="kt-menu__section-text" data-it-i18n="bc_settings_hdr">PENGATURAN</h4>
                     </div>
                     <div class="kt-menu__item" onclick="openModalPass()">
                         <a class="kt-menu__link">
@@ -3775,7 +4535,7 @@ if ($initialTab === 'editor') {
                                 <span class="icon-colored">🔑</span>
                                 <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M632 144c-145.8 0-264 118.2-264 264 0 54.1 16.3 104.4 44.3 146.4l-275.6 275.5a8.03 8.03 0 0 0-2.3 5.7V880c0 4.4 3.6 8 8 8h128c4.4 0 8-3.6 8-8v-64h64c4.4 0 8-3.6 8-8v-64h64c4.4 0 8-3.6 8-8v-64h64c2.1 0 4.2-.8 5.7-2.3l49.9-49.9C579.6 657.7 605.9 672 632 672c145.8 0 264-118.2 264-264S777.8 144 632 144zm0 456c-106 0-192-86-192-192s86-192 192-192 192 86 192 192-86 192-192 192zm56-256a48 48 0 1 0 96 0 48 48 0 1 0-96 0z"/></svg></span>
                             </span>
-                            <span class="kt-menu__link-text">Ganti Password</span>
+                            <span class="kt-menu__link-text" data-it-i18n="bc_chg_pass">Ganti Password</span>
                         </a>
                     </div>
                     <div class="kt-menu__item">
@@ -3784,12 +4544,16 @@ if ($initialTab === 'editor') {
                                 <span class="icon-colored">🚪</span>
                                 <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M868 732h-70.3c-4.8 0-9.3 2.1-12.3 5.8-7 8.5-14.5 16.7-22.4 24.5a353.84 353.84 0 0 1-112.7 75.9A352.8 352.8 0 0 1 512.4 866c-47.9 0-94.3-9.4-137.9-27.8a353.84 353.84 0 0 1-112.7-75.9 353.28 353.28 0 0 1-76-112.5C167.3 606.2 158 559.9 158 512s9.4-94.2 27.8-137.8c17.8-42.1 43.4-80 76-112.5s70.5-58.2 112.7-75.9C418.1 167.4 464.5 158 512.4 158c47.9 0 94.3 9.4 137.9 27.8A353.84 353.84 0 0 1 763 261.7c7.9 7.8 15.4 16 22.4 24.5 3 3.7 7.6 5.8 12.3 5.8H868c6.3 0 10.2-7 6.7-12.3C798 160.8 663.8 80 512 80 273.4 80 80 273.4 80 512s193.4 432 432 432c151.8 0 286-80.8 362.7-199.7 3.5-5.3-.4-12.3-6.7-12.3zm82.4-230.7L826.8 377.7a8 8 0 0 0-11.3 0l-33.9 33.9a8 8 0 0 0 0 11.3l60.5 60.5H412c-4.4 0-8 3.6-8 8v48c0 4.4 3.6 8 8 8h440.1l-60.5 60.5a8 8 0 0 0 0 11.3l33.9 33.9a8 8 0 0 0 11.3 0l123.6-123.6a8 8 0 0 0 0-11.3z"/></svg></span>
                             </span>
-                            <span class="kt-menu__link-text">Log Out</span>
+                            <span class="kt-menu__link-text" data-it-i18n="bc_logout">Log Out</span>
                         </a>
                     </div>
                 </div>
                 <?php else: ?>
                 <!-- Group 1: DOKUMEN PABEAN -->
+                <?php 
+                $hasCustomsMenuAllowed = isMenuAllowed('daftar_dokumen') || isMenuAllowed('transfer') || isMenuAllowed('plant_validation_report') || isMenuAllowed('plant_mismatch_report') || isMenuAllowed('audit_final_report') || isMenuAllowed('editor') || isMenuAllowed('import') || isMenuAllowed('load_erp_odoo') || isMenuAllowed('dokap') || isMenuAllowed('tracking'); 
+                if ($hasCustomsMenuAllowed):
+                ?>
                 <div class="menu-group" id="menu-group-dokumen-pabean" style="display: <?= $hasStandardCustomsDocs ? '' : 'none' ?>;">
                     <div class="kt-menu__section">
                         <h4 class="kt-menu__section-text">DOKUMEN PABEAN</h4>
@@ -3805,6 +4569,16 @@ if ($initialTab === 'editor') {
                             <i class="kt-menu__ver-arrow">›</i>
                         </a>
                     </div>
+                    <div class="kt-menu__item <?= ($initialTab === 'dashboard_h2h') ? 'active' : '' ?>" id="nav-item-dashboard_h2h" onclick="switchMainTab('dashboard_h2h')" style="display: <?= $hasStandardCustomsDocs ? '' : 'none' ?>;">
+                        <a class="kt-menu__link">
+                            <span class="kt-menu__link-icon">
+                                <span class="icon-colored">📈</span>
+                                <span class="icon-monochrome"><i class="fa-solid fa-chart-column" style="font-size:14px;"></i></span>
+                            </span>
+                            <span class="kt-menu__link-text">Persentase H2H Bulanan</span>
+                            <i class="kt-menu__ver-arrow">›</i>
+                        </a>
+                    </div>
                     <?php endif; ?>
 
                     <?php if (isMenuAllowed('transfer')): ?>
@@ -3815,6 +4589,45 @@ if ($initialTab === 'editor') {
                                 <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M880 112H144c-17.7 0-32 14.3-32 32v736c0 17.7 14.3 32 32 32h736c17.7 0 32-14.3 32-32V144c0-17.7-14.3-32-32-32zm-40 376H520V184h320v304zm-360-304v304H184V184h320zm-320 376h320v304H184V488zm360 304V488h320v304H544z"></path></svg></span>
                             </span>
                             <span class="kt-menu__link-text">Data Host to Host</span>
+                            <i class="kt-menu__ver-arrow">›</i>
+                        </a>
+                    </div>
+                    <?php endif; ?>
+
+                    <?php if (isMenuAllowed('transfer') || isMenuAllowed('plant_validation_report')): ?>
+                    <div class="kt-menu__item <?= ($initialTab === 'plant_validation_report') ? 'active' : '' ?>" id="nav-item-plant_validation_report" onclick="switchMainTab('plant_validation_report')" style="display: <?= $hasStandardCustomsDocs ? '' : 'none' ?>;">
+                        <a class="kt-menu__link">
+                            <span class="kt-menu__link-icon">
+                                <span class="icon-colored">🏢</span>
+                                <span class="icon-monochrome"><i class="fa-solid fa-building-circle-check" style="font-size:14px;"></i></span>
+                            </span>
+                            <span class="kt-menu__link-text">Laporan Validasi Plant</span>
+                            <i class="kt-menu__ver-arrow">›</i>
+                        </a>
+                    </div>
+                    <?php endif; ?>
+
+                    <?php if (isMenuAllowed('plant_mismatch_report') || isMenuAllowed('transfer') || isMenuAllowed('plant_validation_report')): ?>
+                    <div class="kt-menu__item <?= ($initialTab === 'plant_mismatch_report') ? 'active' : '' ?>" id="nav-item-plant_mismatch_report" onclick="switchMainTab('plant_mismatch_report')" style="display: <?= $hasStandardCustomsDocs ? '' : 'none' ?>;">
+                        <a class="kt-menu__link">
+                            <span class="kt-menu__link-icon">
+                                <span class="icon-colored">🔍</span>
+                                <span class="icon-monochrome"><i class="fa-solid fa-magnifying-glass-chart" style="font-size:14px;"></i></span>
+                            </span>
+                            <span class="kt-menu__link-text">Audit Salah Plant (Read-Only)</span>
+                            <i class="kt-menu__ver-arrow">›</i>
+                        </a>
+                    </div>
+                    <?php endif; ?>
+
+                    <?php if (isMenuAllowed('audit_final_report') || isMenuAllowed('transfer') || isMenuAllowed('plant_validation_report')): ?>
+                    <div class="kt-menu__item <?= ($initialTab === 'audit_final_report') ? 'active' : '' ?>" id="nav-item-audit_final_report" onclick="switchMainTab('audit_final_report')" style="display: <?= $hasStandardCustomsDocs ? '' : 'none' ?>;">
+                        <a class="kt-menu__link">
+                            <span class="kt-menu__link-icon">
+                                <span class="icon-colored">📑</span>
+                                <span class="icon-monochrome"><i class="fa-solid fa-file-shield" style="font-size:14px;"></i></span>
+                            </span>
+                            <span class="kt-menu__link-text">Laporan Final Audit (BOD/BC)</span>
                             <i class="kt-menu__ver-arrow">›</i>
                         </a>
                     </div>
@@ -3888,20 +4701,25 @@ if ($initialTab === 'editor') {
                     </div>
                     <?php endif; ?>
                 </div>
+                <?php endif; ?>
 
                 <!-- Group: WINLINE ERP -->
+                <?php 
+                $hasWinlineMenuAllowed = isMenuAllowed('winline_sales_invoice') || isMenuAllowed('winline_dn_transfer') || isMenuAllowed('winline_purchase_order') || isMenuAllowed('department_request') || isMenuAllowed('winline_idn') || isMenuAllowed('winline_compare_inv') || isMenuAllowed('winline_material_compare'); 
+                if ($hasWinlineMenuAllowed):
+                ?>
                 <div class="menu-group" id="menu-group-winline-erp" style="display: <?= $hasStandardCustomsDocs ? '' : 'none' ?>;">
                     <div class="kt-menu__section">
-                        <h4 class="kt-menu__section-text">WINLINE ERP</h4>
+                        <h4 class="kt-menu__section-text" data-i18n="nav_winline_erp">WINLINE ERP</h4>
                     </div>
                     <?php if (isMenuAllowed('winline_sales_invoice')): ?>
                     <div class="kt-menu__item <?= ($initialTab === 'winline_sales_invoice') ? 'active' : '' ?>" id="nav-item-winline_sales_invoice" onclick="switchMainTab('winline_sales_invoice')" style="display: <?= $hasStandardCustomsDocs ? '' : 'none' ?>;">
-                        <a class="kt-menu__link" title="Sales Invoice (Integrasi Dokumen H2H BC 2.7, BC 3.0 ke Customer)">
+                        <a class="kt-menu__link" title="Sales Invoice (Integrasi Dokumen H2H BC 2.7, BC 3.0 ke Customer)" data-i18n-title="nav_sales_invoice_title">
                             <span class="kt-menu__link-icon">
                                 <span class="icon-colored">📑</span>
                                 <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M854.6 288.6L657.4 91.4c-9-9-21.2-14.1-33.9-14.1H224c-26.5 0-48 21.5-48 48v768c0 26.5 21.5 48 48 48h576c26.5 0 48-21.5 48-48V322.5c0-12.7-5.1-24.9-14.1-33.9zM648 160.8l119.2 119.2H648V160.8zm136 695.2H240V144h344v168c0 17.7 14.3 32 32 32h168v512zM312 400h400c4.4 0 8 3.6 8 8v16c0 4.4-3.6 8-8 8H312c-4.4 0-8-3.6-8-8v-16c0-4.4 3.6-8 8-8zm0 144h400c4.4 0 8 3.6 8 8v16c0 4.4-3.6 8-8 8H312c-4.4 0-8-3.6-8-8v-16c0-4.4 3.6-8 8-8zm0 144h240c4.4 0 8 3.6 8 8v16c0 4.4-3.6 8-8 8H312c-4.4 0-8-3.6-8-8v-16c0-4.4 3.6-8 8-8z"/></svg></span>
                             </span>
-                            <span class="kt-menu__link-text">Sales Invoice</span>
+                            <span class="kt-menu__link-text" data-i18n="nav_sales_invoice">Sales Invoice</span>
                             <i class="kt-menu__ver-arrow">›</i>
                         </a>
                     </div>
@@ -3909,12 +4727,12 @@ if ($initialTab === 'editor') {
 
                     <?php if (isMenuAllowed('winline_dn_transfer')): ?>
                     <div class="kt-menu__item <?= ($initialTab === 'winline_dn_transfer') ? 'active' : '' ?>" id="nav-item-winline_dn_transfer" onclick="switchMainTab('winline_dn_transfer')" style="display: <?= $hasStandardCustomsDocs ? '' : 'none' ?>;">
-                        <a class="kt-menu__link" title="DN Transfer (Integrasi Dokumen H2H BC 2.7 Antar Framas)">
+                        <a class="kt-menu__link" title="DN Transfer (Integrasi Dokumen H2H BC 2.7 Antar Framas)" data-i18n-title="nav_dn_transfer_title">
                             <span class="kt-menu__link-icon">
                                 <span class="icon-colored">🚚</span>
                                 <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M892 562l-77.4-154.8A64.08 64.08 0 0 0 757.4 374H640V240c0-17.7-14.3-32-32-32H112c-17.7 0-32 14.3-32 32v464c0 17.7 14.3 32 32 32h52.8c12.2 47.7 55.6 82 107.2 82s95-34.3 107.2-82h229.6c12.2 47.7 55.6 82 107.2 82s95-34.3 107.2-82H896c17.7 0 32-14.3 32-32v-92.4c0-23.7-9.4-46.4-26-63.6zM760 446l54 108H640V446h120zM272 782c-26.5 0-48-21.5-48-48s21.5-48 48-48 48 21.5 48 48-21.5 48-48 48zm444 0c-26.5 0-48-21.5-48-48s21.5-48 48-48 48 21.5 48 48-21.5 48-48 48z"/></svg></span>
                             </span>
-                            <span class="kt-menu__link-text">DN Transfer</span>
+                            <span class="kt-menu__link-text" data-i18n="nav_dn_transfer">DN Transfer</span>
                             <i class="kt-menu__ver-arrow">›</i>
                         </a>
                     </div>
@@ -3922,12 +4740,12 @@ if ($initialTab === 'editor') {
 
                     <?php if (isMenuAllowed('winline_purchase_order')): ?>
                     <div class="kt-menu__item <?= ($initialTab === 'winline_purchase_order') ? 'active' : '' ?>" id="nav-item-winline_purchase_order" onclick="switchMainTab('winline_purchase_order')" style="display: <?= $hasStandardCustomsDocs ? '' : 'none' ?>;">
-                        <a class="kt-menu__link" title="Purchase Order (Integrasi Dokumen H2H BC 2.3, BC 4.0, BC 1.6)">
+                        <a class="kt-menu__link" title="Purchase Order (Integrasi Dokumen H2H BC 2.3, BC 4.0, BC 1.6)" data-i18n-title="nav_purchase_order_title">
                             <span class="kt-menu__link-icon">
                                 <span class="icon-colored">🛒</span>
                                 <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M832 312H696v-16c0-101.6-82.4-184-184-184s-184 82.4-184 184v16H192c-17.7 0-32 14.3-32 32v536c0 17.7 14.3 32 32 32h640c17.7 0 32-14.3 32-32V344c0-17.7-14.3-32-32-32zm-436-16c0-68.5 55.5-124 124-124s124 55.5 124 124v16H396v-16zm376 568H232V384h540v480z"/></svg></span>
                             </span>
-                            <span class="kt-menu__link-text">Purchase Order</span>
+                            <span class="kt-menu__link-text" data-i18n="nav_purchase_order">Purchase Order</span>
                             <i class="kt-menu__ver-arrow">›</i>
                         </a>
                     </div>
@@ -3935,12 +4753,12 @@ if ($initialTab === 'editor') {
 
                     <?php if (isMenuAllowed('department_request')): ?>
                     <div class="kt-menu__item <?= ($initialTab === 'department_request') ? 'active' : '' ?>" id="nav-item-department_request" onclick="switchMainTab('department_request')" style="display: <?= $hasStandardCustomsDocs ? '' : 'none' ?>;">
-                        <a class="kt-menu__link" title="Department Request (Permintaan Pengeluaran Barang Antar Departemen)">
+                        <a class="kt-menu__link" title="Department Request (Permintaan Pengeluaran Barang Antar Departemen)" data-i18n-title="nav_department_request_title">
                             <span class="kt-menu__link-icon">
                                 <span class="icon-colored">📋</span>
                                 <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M880 112H144c-17.7 0-32 14.3-32 32v736c0 17.7 14.3 32 32 32h736c17.7 0 32-14.3 32-32V144c0-17.7-14.3-32-32-32zm-40 728H184V184h656v656zM280 288h464v64H280zm0 160h464v64H280zm0 160h288v64H280z"/></svg></span>
                             </span>
-                            <span class="kt-menu__link-text">Department Request</span>
+                            <span class="kt-menu__link-text" data-i18n="nav_department_request">Department Request</span>
                             <i class="kt-menu__ver-arrow">›</i>
                         </a>
                     </div>
@@ -3948,17 +4766,17 @@ if ($initialTab === 'editor') {
 
                     <!-- Submenu: Winline Compare -->
                     <?php 
-                    $isWinlineCompareAllowed = isMenuAllowed('winline_idn') || isMenuAllowed('winline_compare_inv');
-                    $isWinlineCompareActive = in_array($initialTab, ['winline_idn', 'winline_compare_inv']);
+                    $isWinlineCompareAllowed = isMenuAllowed('winline_idn') || isMenuAllowed('winline_compare_inv') || isMenuAllowed('winline_material_compare') || isMenuAllowed('winline_reconcile_idn');
+                    $isWinlineCompareActive = in_array($initialTab, ['winline_idn', 'winline_compare_inv', 'winline_material_compare', 'winline_reconcile_idn']);
                     ?>
                     <?php if ($isWinlineCompareAllowed): ?>
                     <div class="kt-menu__item kt-menu__item--submenu <?= $isWinlineCompareActive ? 'kt-menu__item--open' : '' ?>" id="nav-item-winline_compare_parent" style="display: <?= $hasStandardCustomsDocs ? '' : 'none' ?>;">
-                        <a class="kt-menu__link" onclick="toggleSubmenu('nav-item-winline_compare_parent')" title="Winline Compare (Rekonsiliasi Winline vs IT Inventory/Ceisa)">
+                        <a class="kt-menu__link" onclick="toggleSubmenu('nav-item-winline_compare_parent')" title="Winline Compare (Rekonsiliasi Winline vs IT Inventory/Ceisa)" data-i18n-title="nav_winline_compare_title">
                             <span class="kt-menu__link-icon">
                                 <span class="icon-colored">⚖️</span>
                                 <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M848 356H548V140c0-6.6-5.4-12-12-12h-40c-6.6 0-12 5.4-12 12v216H176c-4.4 0-8 3.6-8 8v60c0 4.4 3.6 8 8 8h672c4.4 0 8-3.6 8-8v-60c0-4.4-3.6-8-8-8zM240 760c0 22.1 17.9 40 40 40h72c22.1 0 40-17.9 40-40V512H240v248zm432-248v248c0 22.1 17.9 40 40 40h72c22.1 0 40-17.9 40-40V512H672z"/></svg></span>
                             </span>
-                            <span class="kt-menu__link-text" style="font-weight: 600;">Winline Compare</span>
+                            <span class="kt-menu__link-text" data-i18n="nav_winline_compare" style="font-weight: 600;">Winline Compare</span>
                             <span class="kt-menu__arrow">▶</span>
                         </a>
                         <div class="kt-menu__sub" id="winline_compare_submenu">
@@ -3967,8 +4785,9 @@ if ($initialTab === 'editor') {
                                 <a class="kt-menu__link" title="IDN (Incoming Delivery Note)">
                                     <span class="kt-menu__link-icon">
                                         <span class="icon-colored">📥</span>
+                                        <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M862 736l-44.4-44.4c-3.1-3.1-8.2-3.1-11.3 0L544 953.5V104c0-4.4-3.6-8-8-8h-64c-4.4 0-8 3.6-8 8v849.5L201.7 691.6c-3.1-3.1-8.2-3.1-11.3 0L146 736c-3.1 3.1-3.1 8.2 0 11.3l360.3 360.3c3.1 3.1 8.2 3.1 11.3 0L862 747.3c3.1-3.1 3.1-8.2 0-11.3z"/></svg></span>
                                     </span>
-                                    <span class="kt-menu__link-text">IDN (Incoming Delivery Note)</span>
+                                    <span class="kt-menu__link-text" data-i18n="nav_winline_idn">IDN (Incoming Delivery Note)</span>
                                 </a>
                             </div>
                             <?php endif; ?>
@@ -3978,8 +4797,33 @@ if ($initialTab === 'editor') {
                                 <a class="kt-menu__link" title="IDN vs IT Inventory / CEISA">
                                     <span class="kt-menu__link-icon">
                                         <span class="icon-colored">🔄</span>
+                                        <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M759.2 383c-4.6-6.3-11.8-10-19.6-10H580.4c-8.8 0-16 7.2-16 16v120c0 8.8 7.2 16 16 16h87.7c-38.3 75.9-114.7 127.3-203.2 131.7-86.4 4.3-162.7-44.5-195.9-122.9-4.8-11.4-17.8-16.7-29.2-11.9l-55.5 23.8c-11.4 4.8-16.7 17.8-11.9 29.2 49.3 116.5 162.6 189 291.1 182.5 125.7-6.3 234.3-79.5 289.4-188.4V629c0 8.8 7.2 16 16 16h120c8.8 0 16-7.2 16-16V399c0-6.1-2.4-11.9-6.8-16zM264.8 641c4.6 6.3 11.8 10 19.6 10h159.2c8.8 0 16-7.2 16-16V515c0-8.8-7.2-16-16-16h-87.7c38.3-75.9 114.7-127.3 203.2-131.7 86.4-4.3 162.7 44.5 195.9 122.9 4.8 11.4 17.8 16.7 29.2 11.9l55.5-23.8c11.4-4.8 16.7-17.8 11.9-29.2-49.3-116.5-162.6-189-291.1-182.5-125.7 6.3-234.3 79.5-289.4 188.4V395c0-8.8-7.2-16-16-16h-120c-8.8 0-16 7.2-16 16v230c0 6.1 2.4 11.9 6.8 16z"/></svg></span>
                                     </span>
-                                    <span class="kt-menu__link-text">IDN vs IT Inventory</span>
+                                    <span class="kt-menu__link-text" data-i18n="nav_winline_compare_inv">IDN vs IT Inventory</span>
+                                </a>
+                            </div>
+                            <?php endif; ?>
+
+                            <?php if (isMenuAllowed('winline_material_compare')): ?>
+                            <div class="kt-menu__item <?= ($initialTab === 'winline_material_compare') ? 'active' : '' ?>" id="nav-item-winline_material_compare" onclick="switchMainTab('winline_material_compare')">
+                                <a class="kt-menu__link" title="Komparasi Master Barang Winline vs Bea Cukai">
+                                    <span class="kt-menu__link-icon">
+                                        <span class="icon-colored">🏷️</span>
+                                        <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M483.2 790.3L861.4 412c1.7-1.7 2.5-4 2.3-6.4l-14.4-142c-.4-4.1-3.7-7.4-7.8-7.8l-142-14.4c-2.4-.2-4.7.6-6.4 2.3L314.9 621.9c-3.1 3.1-3.1 8.2 0 11.3l157 157.1c3.1 3.1 8.2 3.1 11.3 0zm207-483.5a32 32 0 1 0 64 0 32 32 0 0 0-64 0zM375.4 797.7L184.2 606.5c-3.1-3.1-3.1-8.2 0-11.3L482.4 297c1.7-1.7 4-2.5 6.4-2.3l108.6 11-44.5 44.5-84.3-8.6c-4.1-.4-7.4 2.9-7.8 7l-8.6 84.3-242 242 145.4 145.4 20-20.6c3.1-3.1 8.2-3.1 11.3 0l21.2 21.2c3.1 3.1 3.1 8.2 0 11.3l-32.9 33.9c-3.1 3.1-8.2 3.1-11.3 0z"/></svg></span>
+                                    </span>
+                                    <span class="kt-menu__link-text" data-i18n="nav_winline_material_compare">Master Barang (Winline vs BC)</span>
+                                </a>
+                            </div>
+                            <?php endif; ?>
+
+                            <?php if (isMenuAllowed('winline_reconcile_idn') || isMenuAllowed('winline_compare_inv')): ?>
+                            <div class="kt-menu__item <?= ($initialTab === 'winline_reconcile_idn') ? 'active' : '' ?>" id="nav-item-winline_reconcile_idn" onclick="switchMainTab('winline_reconcile_idn')">
+                                <a class="kt-menu__link" title="Reconsile IDN vs Pemasukan Dokumen BC">
+                                    <span class="kt-menu__link-icon">
+                                        <span class="icon-colored">🔗</span>
+                                        <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M574 665.4a8.03 8.03 0 0 0-11.3 0L449.5 778.6c-49.9 49.9-131 49.9-180.9 0s-49.9-131 0-180.9l113.2-113.2c49.9-49.9 131-49.9 180.9 0 6.2 6.2 16.4 6.2 22.6 0l45.3-45.3c6.2-6.2 6.2-16.4 0-22.6-74.8-74.8-196.2-74.8-271 0L226.4 529.8c-74.8 74.8-74.8 196.2 0 271s196.2 74.8 271 0l113.2-113.2c3.1-3.1 3.1-8.2 0-11.3L574 665.4zm223.6-439c-74.8-74.8-196.2-74.8-271 0L413.4 339.6c-3.1 3.1-3.1 8.2 0 11.3l36.6 36.6c3.1 3.1 8.2 3.1 11.3 0l113.2-113.2c49.9-49.9 131-49.9 180.9 0s49.9 131 0 180.9L642.2 568.4c-49.9 49.9-131 49.9-180.9 0-6.2-6.2-16.4-6.2-22.6 0l-45.3 45.3c-6.2 6.2-6.2 16.4 0 22.6 74.8 74.8 196.2 74.8 271 0l113.2-113.2c74.8-74.8 74.8-196.2 0-271z"/></svg></span>
+                                    </span>
+                                    <span class="kt-menu__link-text" data-i18n="nav_winline_reconcile_idn">Reconsile IDN</span>
                                 </a>
                             </div>
                             <?php endif; ?>
@@ -3987,6 +4831,7 @@ if ($initialTab === 'editor') {
                     </div>
                     <?php endif; ?>
                 </div>
+                <?php endif; ?>
 
                 <!-- Group 1B: MANIFES ONLINE (BC 1.1) -->
                 <div class="menu-group" id="menu-group-manifes" style="display: <?= $hasRoleManifest ? '' : 'none' ?>;">
@@ -4036,11 +4881,11 @@ if ($initialTab === 'editor') {
 
                     <!-- Sub Modul: Data Master (Expandable) -->
                     <?php 
-                    $isMasterAllowed = isMenuAllowed('inv_material') || isMenuAllowed('inv_koreksi_klas') || isMenuAllowed('inv_bom') || isMenuAllowed('inv_jaminan');
-                    $isMasterActive = in_array($initialTab, ['inv_material', 'inv_koreksi_klas', 'inv_bom', 'inv_jaminan']);
+                    $isMasterAllowed = isMenuAllowed('inv_material') || isMenuAllowed('inv_valid_code') || isMenuAllowed('inv_distinct_matrix') || isMenuAllowed('inv_material_similarity') || isMenuAllowed('inv_koreksi_klas') || isMenuAllowed('inv_bom') || isMenuAllowed('inv_jaminan');
+                    $isMasterActive = in_array($initialTab, ['inv_material', 'inv_valid_code', 'inv_distinct_matrix', 'inv_material_similarity', 'inv_koreksi_klas', 'inv_bom', 'inv_jaminan']);
                     ?>
                     <?php if ($isMasterAllowed): ?>
-                    <div class="kt-menu__item kt-menu__item--submenu <?= $isMasterActive ? 'kt-menu__item--open' : '' ?>" id="nav-item-master_parent">
+                    <div class="kt-menu__item kt-menu__item--submenu kt-menu__item--open" id="nav-item-master_parent">
                         <a class="kt-menu__link" onclick="toggleSubmenu('nav-item-master_parent')" title="Klik untuk membuka/menutup Data Master">
                             <span class="kt-menu__link-icon">
                                 <span class="icon-colored">📁</span>
@@ -4067,6 +4912,42 @@ if ($initialTab === 'editor') {
                             </div>
                             <?php endif; ?>
 
+                            <?php if (isMenuAllowed('inv_valid_code') || isMenuAllowed('inv_material')): ?>
+                            <div class="kt-menu__item <?= ($initialTab === 'inv_valid_code') ? 'active' : '' ?>" id="nav-item-inv_valid_code" onclick="switchMainTab('inv_valid_code')">
+                                <a class="kt-menu__link" title="Report kepatuhan & persentase kode barang tidak sesuai rule Winline ERP">
+                                    <span class="kt-menu__link-icon">
+                                        <span class="icon-colored">🛡️</span>
+                                        <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M866.9 169.9L527.1 54.1C523 52.7 517.5 52 512 52s-11 .7-15.1 2.1L157.1 169.9c-8.3 2.8-15.1 12.4-15.1 21.2v482.4c0 8.8 5.7 20.4 12.6 25.9L499.3 968c3.5 2.7 8 4.1 12.6 4.1s9.2-1.4 12.6-4.1l344.7-268.6c6.9-5.4 12.6-17 12.6-25.9V191.1c.2-8.8-6.6-18.3-14.9-21.2zM810 654.3L512 886.5 214 654.3V226.7l298-101.6 298 101.6v427.6zm-152.2-265L469.5 577.6l-86.7-86.7c-3.1-3.1-8.2-3.1-11.3 0l-33.9 33.9c-3.1 3.1-3.1 8.2 0 11.3l126.2 126.2c3.1 3.1 8.2 3.1 11.3 0l227.9-227.9c3.1-3.1 3.1-8.2 0-11.3l-33.9-33.8c-3.1-3.1-8.2-3.1-11.3 0z"/></svg></span>
+                                    </span>
+                                    <span class="kt-menu__link-text">Cek Kode Valid</span>
+                                </a>
+                            </div>
+                            <?php endif; ?>
+
+                            <?php if (isMenuAllowed('inv_distinct_matrix') || isMenuAllowed('inv_material')): ?>
+                            <div class="kt-menu__item <?= ($initialTab === 'inv_distinct_matrix') ? 'active' : '' ?>" id="nav-item-inv_distinct_matrix" onclick="switchMainTab('inv_distinct_matrix')">
+                                <a class="kt-menu__link" title="Matriks Barang Unik (DISTINCT) Semua Barang & Semua Plant">
+                                    <span class="kt-menu__link-icon">
+                                        <span class="icon-colored">🧩</span>
+                                        <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M464 144H160c-8.8 0-16 7.2-16 16v304c0 8.8 7.2 16 16 16h304c8.8 0 16-7.2 16-16V160c0-8.8-7.2-16-16-16zm-52 268H212V212h200v200zm452-268H560c-8.8 0-16 7.2-16 16v304c0 8.8 7.2 16 16 16h304c8.8 0 16-7.2 16-16V160c0-8.8-7.2-16-16-16zm-52 268H612V212h200v200zm52 132H560c-8.8 0-16 7.2-16 16v304c0 8.8 7.2 16 16 16h304c8.8 0 16-7.2 16-16V560c0-8.8-7.2-16-16-16zm-52 268H612V612h200v200zM464 544H160c-8.8 0-16 7.2-16 16v304c0 8.8 7.2 16 16 16h304c8.8 0 16-7.2 16-16V560c0-8.8-7.2-16-16-16zm-52 268H212V612h200v200z"/></svg></span>
+                                    </span>
+                                    <span class="kt-menu__link-text">Matriks Unik (All Plants)</span>
+                                </a>
+                            </div>
+                            <?php endif; ?>
+
+                            <?php if (isMenuAllowed('inv_material_similarity') || isMenuAllowed('inv_material')): ?>
+                            <div class="kt-menu__item <?= ($initialTab === 'inv_material_similarity') ? 'active' : '' ?>" id="nav-item-inv_material_similarity" onclick="switchMainTab('inv_material_similarity')">
+                                <a class="kt-menu__link" title="Identifikasi barang mirip dan penyelarasan ke seluruh data transaksi">
+                                    <span class="kt-menu__link-icon">
+                                        <span class="icon-colored">🔀</span>
+                                        <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M759.2 383c-4.6-6.3-11.8-10-19.6-10H580.4c-8.8 0-16 7.2-16 16v120c0 8.8 7.2 16 16 16h87.7c-38.3 75.9-114.7 127.3-203.2 131.7-86.4 4.3-162.7-44.5-195.9-122.9-4.8-11.4-17.8-16.7-29.2-11.9l-55.5 23.8c-11.4 4.8-16.7 17.8-11.9 29.2 49.3 116.5 162.6 189 291.1 182.5 125.7-6.3 234.3-79.5 289.4-188.4V629c0 8.8 7.2 16 16 16h120c8.8 0 16-7.2 16-16V399c0-6.1-2.4-11.9-6.8-16zM264.8 641c4.6 6.3 11.8 10 19.6 10h159.2c8.8 0 16-7.2 16-16V515c0-8.8-7.2-16-16-16h-87.7c38.3-75.9 114.7-127.3 203.2-131.7 86.4-4.3 162.7 44.5 195.9 122.9 4.8 11.4 17.8 16.7 29.2 11.9l55.5-23.8c11.4-4.8 16.7-17.8 11.9-29.2-49.3-116.5-162.6-189-291.1-182.5-125.7 6.3-234.3 79.5-289.4 188.4V395c0-8.8-7.2-16-16-16h-120c-8.8 0-16 7.2-16 16v230c0 6.1 2.4 11.9 6.8 16z"/></svg></span>
+                                    </span>
+                                    <span class="kt-menu__link-text">Harmonisasi Kode Mirip</span>
+                                </a>
+                            </div>
+                            <?php endif; ?>
+
                             <?php if (isMenuAllowed('inv_koreksi_klas') || isMenuAllowed('inv_material')): ?>
                             <div class="kt-menu__item <?= ($initialTab === 'inv_koreksi_klas') ? 'active' : '' ?>" id="nav-item-inv_koreksi_klas" onclick="switchMainTab('inv_koreksi_klas')">
                                 <a class="kt-menu__link">
@@ -4074,7 +4955,7 @@ if ($initialTab === 'editor') {
                                         <span class="icon-colored">⚠️</span>
                                         <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M464 720a48 48 0 1 0 96 0 48 48 0 1 0-96 0zm16-480c-17.7 0-32 14.3-32 32v240c0 17.7 14.3 32 32 32s32-14.3 32-32V272c0-17.7-14.3-32-32-32zm472 496L566 160c-24-41.6-84-41.6-108 0L72 736c-24 41.6 6 96 54 96h768c48 0 78-54.4 54-96zM814 768H210L512 244l302 524z"/></svg></span>
                                     </span>
-                                    <span class="kt-menu__link-text">Koreksi Klasifikasi IT Inv<?= $isAdmin ? ' (KLAS)' : '' ?></span>
+                                    <span class="kt-menu__link-text">Koreksi Klasifikasi (KLAS)</span>
                                 </a>
                             </div>
                             <?php endif; ?>
@@ -4270,7 +5151,7 @@ if ($initialTab === 'editor') {
                         'it_inventory_1d_cg', 'it_inventory_1d_w', 'it_inventory_log'
                     ]) || ($userRole === 'bc');
                     ?>
-                    <div class="kt-menu__item kt-menu__item--submenu <?= $isItInvActive ? 'kt-menu__item--open' : '' ?>" id="nav-item-it_inventory_parent">
+                    <div class="kt-menu__item kt-menu__item--submenu kt-menu__item--open" id="nav-item-it_inventory_parent">
                         <a class="kt-menu__link" onclick="toggleSubmenu('nav-item-it_inventory_parent')" title="Klik untuk membuka/menutup sub modul IT Inventory">
                             <span class="kt-menu__link-icon">
                                 <span class="icon-colored">📊</span>
@@ -4286,7 +5167,7 @@ if ($initialTab === 'editor') {
                                         <span class="icon-colored">📥</span>
                                         <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M862 736l-44.4-44.4c-3.1-3.1-8.2-3.1-11.3 0L544 953.5V104c0-4.4-3.6-8-8-8h-64c-4.4 0-8 3.6-8 8v849.5L201.7 691.6c-3.1-3.1-8.2-3.1-11.3 0L146 736c-3.1 3.1-3.1 8.2 0 11.3l360.3 360.3c3.1 3.1 8.2 3.1 11.3 0L862 747.3c3.1-3.1 3.1-8.2 0-11.3z"/></svg></span>
                                     </span>
-                                    <span class="kt-menu__link-text">Laporan Pemasukan</span>
+                                    <span class="kt-menu__link-text" data-it-i18n="sb_1a">Laporan Pemasukan</span>
                                     <span class="kt-menu__badge-sub">1A</span>
                                 </a>
                             </div>
@@ -4296,7 +5177,7 @@ if ($initialTab === 'editor') {
                                         <span class="icon-colored">📤</span>
                                         <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M862 288L501.7 72.3c-3.1-3.1-8.2-3.1-11.3 0L130.1 288c-3.1 3.1-3.1 8.2 0 11.3l44.4 44.4c3.1 3.1 8.2 3.1 11.3 0L464 74.5V920c0 4.4 3.6 8 8 8h64c4.4 0 8-3.6 8-8V74.5l278.2 269.2c3.1 3.1 8.2 3.1 11.3 0l44.4-44.4c3.1-3.1 3.1-8.2 0-11.3z"/></svg></span>
                                     </span>
-                                    <span class="kt-menu__link-text">Laporan Pengeluaran</span>
+                                    <span class="kt-menu__link-text" data-it-i18n="sb_1b">Laporan Pengeluaran</span>
                                     <span class="kt-menu__badge-sub">1B</span>
                                 </a>
                             </div>
@@ -4306,7 +5187,7 @@ if ($initialTab === 'editor') {
                                         <span class="icon-colored">⏳</span>
                                         <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M742 224h-44v-80c0-4.4-3.6-8-8-8H334c-4.4 0-8 3.6-8 8v80h-44c-17.7 0-32 14.3-32 32v120c0 102.2 68.2 189.7 162.7 218.4C318.2 622.7 250 710.2 250 812.4V932c0 17.7 14.3 32 32 32h444c17.7 0 32-14.3 32-32V812.4c0-102.2-68.2-189.7-162.7-218.4C673.8 565.3 742 477.8 742 376V256c0-17.7-14.3-32-32-32zm-76 152c0 86-70 156-156 156s-156-70-156-156V280h312v96zm0 436.4c0 86-70 156-156 156s-156-70-156-156V716c0-86 70-156 156-156s156 70 156 156v96.4z"/></svg></span>
                                     </span>
-                                    <span class="kt-menu__link-text">Posisi WIP</span>
+                                    <span class="kt-menu__link-text" data-it-i18n="sb_1c">Posisi WIP</span>
                                     <span class="kt-menu__badge-sub">1C</span>
                                 </a>
                             </div>
@@ -4316,7 +5197,7 @@ if ($initialTab === 'editor') {
                                         <span class="icon-colored">🏭</span>
                                         <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M536.1 273H488c-4.4 0-8 3.6-8 8v294.9c0 2.6 1.2 5 3.3 6.5l170.8 122.8c3.6 2.6 8.6 1.8 11.2-1.8l28.6-39.7c2.6-3.6 1.8-8.6-1.8-11.2L544.1 537.4V281c0-4.4-3.6-8-8-8zm219.8-75.9A399.4 399.4 0 0 0 512 80C273.4 80 80 273.4 80 512s193.4 432 432 432c208.6 0 382.4-147.8 422.3-343.8 1.1-5.3-2.6-10.2-8-10.2h-62.8c-4 0-7.5 2.9-8.2 6.9-34.1 161.4-177.3 283.1-343.3 283.1-194.4 0-352-157.6-352-352S297.6 176 492 176c98.6 0 187.7 40.8 251.4 106.6l-89.9 89.9c-3.1 3.1-3.1 8.2 0 11.3l42.4 42.4c3.1 3.1 8.2 3.1 11.3 0l169.7-169.7c3.1-3.1 3.1-8.2 0-11.3L755.9 197.1z"/></svg></span>
                                     </span>
-                                    <span class="kt-menu__link-text">Mutasi Barang</span>
+                                    <span class="kt-menu__link-text" data-it-i18n="sb_1d">Mutasi Barang</span>
                                     <span class="kt-menu__badge-sub">1D</span>
                                 </a>
                             </div>
@@ -4326,7 +5207,7 @@ if ($initialTab === 'editor') {
                                         <span class="icon-colored">📜</span>
                                         <span class="icon-monochrome"><svg viewBox="64 64 896 896" width="16" height="16" fill="currentColor"><path d="M854.6 288.6L657.4 91.4c-9-9-21.2-14.1-33.9-14.1H224c-26.5 0-48 21.5-48 48v768c0 26.5 21.5 48 48 48h576c26.5 0 48-21.5 48-48V322.5c0-12.7-5.1-24.9-14.1-33.9zM648 160.8l119.2 119.2H648V160.8zm136 695.2H240V144h344v168c0 17.7 14.3 32 32 32h168v512zm-464-168h352c4.4 0 8-3.6 8-8v-48c0-4.4-3.6-8-8-8H320c-4.4 0-8 3.6-8 8v48c0 4.4 3.6 8 8 8zm0-136h352c4.4 0 8-3.6 8-8v-48c0-4.4-3.6-8-8-8H320c-4.4 0-8 3.6-8 8v48c0 4.4 3.6 8 8 8z"/></svg></span>
                                     </span>
-                                    <span class="kt-menu__link-text">Log Perubahan Data</span>
+                                    <span class="kt-menu__link-text" data-it-i18n="sb_log">Log Perubahan Data</span>
                                 </a>
                             </div>
                         </div>
@@ -4404,6 +5285,7 @@ if ($initialTab === 'editor') {
                             <i class="kt-menu__ver-arrow">›</i>
                         </a>
                     </div>
+                    <?php if (strtolower(trim($_SESSION['user_id'] ?? '')) === 'dp'): ?>
                     <div class="kt-menu__item <?= ($initialTab === 'db') ? 'active' : '' ?>" id="nav-item-db" onclick="switchMainTab('db')">
                         <a class="kt-menu__link">
                             <span class="kt-menu__link-icon">
@@ -4414,6 +5296,7 @@ if ($initialTab === 'editor') {
                             <i class="kt-menu__ver-arrow">›</i>
                         </a>
                     </div>
+                    <?php endif; ?>
                     <div class="kt-menu__item <?= ($initialTab === 'tools') ? 'active' : '' ?>" id="nav-item-tools" onclick="switchMainTab('tools')">
                         <a class="kt-menu__link" title="INHOST TOOLS (Konversi TPB, Kamus BTKI 2022, AI PDF Extractor)">
                             <span class="kt-menu__link-icon">
@@ -4584,9 +5467,11 @@ if ($initialTab === 'editor') {
                         <button type="button" class="lang-btn notranslate" data-lang="en" onclick="setAppLanguage('en')" title="English" translate="no">
                             <span class="flag-icon">🇬🇧</span> <span>EN</span>
                         </button>
+                        <?php if ($userRole !== 'bc'): ?>
                         <button type="button" class="lang-btn notranslate" data-lang="vi" onclick="setAppLanguage('vi')" title="Tiếng Việt" translate="no">
                             <span class="flag-icon">🇻🇳</span> <span>VI</span>
                         </button>
+                        <?php endif; ?>
                     </div>
 
                     <!-- Theme Selector -->
@@ -4600,8 +5485,49 @@ if ($initialTab === 'editor') {
                 </div>
             </header>
 
+            <!-- MULTI-TAB WORKSPACE BAR (MDI) -->
+            <div id="tabWorkspaceBar" class="tab-workspace-bar" style="<?= $enableWorkspaceTabs ? '' : 'display:none !important;' ?>">
+                <div class="tab-workspace-scroll" id="tabWorkspaceScroll"></div>
+                <div class="tab-workspace-actions" id="tabWorkspaceActions">
+                    <!-- Dropdown List of Open Tabs -->
+                    <div class="open-tabs-dropdown-container" id="openTabsDropdownContainer">
+                        <button type="button" class="tab-act-btn" id="btnOpenTabsDropdown" onclick="toggleOpenTabsDropdown(event)" title="Daftar Halaman Terbuka (Pilih Tab)">
+                            <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M7 10l5 5 5-5z"/></svg>
+                        </button>
+                        <div id="openTabsDropdownMenu" class="open-tabs-dropdown-menu" style="display:none;">
+                            <div class="open-tabs-dropdown-header">
+                                <span>Daftar Tab Terbuka <span id="openTabsHeaderCount">(0)</span></span>
+                                <span style="cursor:pointer; color:var(--danger); font-size:9px;" onclick="closeAllTabs(); closeOpenTabsDropdown();" title="Tutup Semua Tab">Tutup Semua</span>
+                            </div>
+                            <div class="open-tabs-search-box">
+                                <input type="text" id="openTabsSearchInput" class="open-tabs-search-input" placeholder="🔍 Cari tab terbuka..." oninput="renderOpenTabsDropdownList(this.value)">
+                            </div>
+                            <div class="open-tabs-dropdown-list" id="openTabsListContainer"></div>
+                        </div>
+                    </div>
+                    <!-- Scroll Left / Right -->
+                    <button type="button" class="tab-act-btn" onclick="scrollWorkspaceTabs(-160)" title="Gulir Tab ke Kiri">
+                        <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></svg>
+                    </button>
+                    <button type="button" class="tab-act-btn" onclick="scrollWorkspaceTabs(160)" title="Gulir Tab ke Kanan">
+                        <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/></svg>
+                    </button>
+                    <div class="tab-act-divider"></div>
+                    <!-- Reload, Close Others, Close All -->
+                    <button type="button" class="tab-act-btn" onclick="reloadActiveTab()" title="Muat Ulang Tab Aktif (Reload)">
+                        <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
+                    </button>
+                    <button type="button" class="tab-act-btn" onclick="closeOtherTabs()" title="Tutup Tab Lainnya">
+                        <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M19 4H5c-1.11 0-2 .9-2 2v12c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2V6c0-1.1-.89-2-2-2zm0 14H5V8h14v10z"/></svg>
+                    </button>
+                    <button type="button" class="tab-act-btn btn-close-all" onclick="closeAllTabs()" title="Tutup Semua Tab">
+                        <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+                    </button>
+                </div>
+            </div>
+
             <!-- MAIN IFRAME VIEW -->
-            <div id="iframeWrapper" style="flex:1; width:100%; height:calc(100vh - 38px); position:relative; overflow:hidden;">
+            <div id="iframeWrapper" style="flex:1; width:100%; height:<?= $enableWorkspaceTabs ? 'calc(100vh - 72px)' : 'calc(100vh - 38px)' ?>; position:relative; overflow:hidden;">
                 <!-- LOADER OVERLAY -->
                 <div id="iframeLoader" class="iframe-loader-overlay">
                     <div class="iframe-top-progress"></div>
@@ -4791,6 +5717,7 @@ if ($initialTab === 'editor') {
         let currentCmpId = '<?= htmlspecialchars($sessionCmpId) ?>';
         let allCompanies = <?= json_encode($companies) ?>;
         const isAdmin = <?= $isAdmin ? 'true' : 'false' ?>;
+        const isDpUser = <?= (strtolower(trim($_SESSION['user_id'] ?? '')) === 'dp') ? 'true' : 'false' ?>;
         const canSwitchCompany = <?= (!empty($isAdmin) || !empty($_SESSION['can_switch_company'])) ? 'true' : 'false' ?>;
         const isSuperAdmin = <?= $isSuperAdmin ? 'true' : 'false' ?>;
         const isCompanyAdmin = <?= $isCompanyAdmin ? 'true' : 'false' ?>;
@@ -4887,11 +5814,23 @@ if ($initialTab === 'editor') {
 
             // Section Dokumen Pabean
             const grpPabean = document.getElementById('menu-group-dokumen-pabean');
-            if (grpPabean) grpPabean.style.display = hasCustoms ? '' : 'none';
+            if (grpPabean) {
+                if (grpPabean.getAttribute('data-perm-hidden') === '1') {
+                    grpPabean.style.display = 'none';
+                } else {
+                    grpPabean.style.display = hasCustoms ? '' : 'none';
+                }
+            }
 
             // Section Winline ERP
             const grpWinline = document.getElementById('menu-group-winline-erp');
-            if (grpWinline) grpWinline.style.display = hasCustoms ? '' : 'none';
+            if (grpWinline) {
+                if (grpWinline.getAttribute('data-perm-hidden') === '1') {
+                    grpWinline.style.display = 'none';
+                } else {
+                    grpWinline.style.display = hasCustoms ? '' : 'none';
+                }
+            }
 
             // Section Manifes Online
             const grpMan = document.getElementById('menu-group-manifes');
@@ -4901,8 +5840,20 @@ if ($initialTab === 'editor') {
             const elDash = document.getElementById('nav-item-daftar_dokumen');
             if (elDash) elDash.style.display = hasCustoms ? '' : 'none';
 
+            const elDashH2h = document.getElementById('nav-item-dashboard_h2h');
+            if (elDashH2h) elDashH2h.style.display = hasCustoms ? '' : 'none';
+
             const elTrans = document.getElementById('nav-item-transfer');
             if (elTrans) elTrans.style.display = hasCustoms ? '' : 'none';
+
+            const elPvr = document.getElementById('nav-item-plant_validation_report');
+            if (elPvr) elPvr.style.display = hasCustoms ? '' : 'none';
+
+            const elPmr = document.getElementById('nav-item-plant_mismatch_report');
+            if (elPmr) elPmr.style.display = hasCustoms ? '' : 'none';
+
+            const elAfr = document.getElementById('nav-item-audit_final_report');
+            if (elAfr) elAfr.style.display = hasCustoms ? '' : 'none';
 
             const elEdit = document.getElementById('nav-item-editor');
             if (elEdit) elEdit.style.display = hasCustoms ? '' : 'none';
@@ -4956,7 +5907,11 @@ if ($initialTab === 'editor') {
 
         const breadcrumbTitles = {
             'daftar_dokumen': 'Dashboard Ceisa 4.0',
+            'dashboard_h2h': 'Dashboard Persentase H2H',
             'transfer': 'Data Host to Host',
+            'plant_validation_report': 'Laporan Validasi & Rekonsiliasi Lokasi Plant',
+            'plant_mismatch_report': 'Laporan Audit Ketidaksesuaian Lokasi Plant (Read-Only)',
+            'audit_final_report': 'Laporan Final Audit Perbaikan & Bea Cukai (BOD)',
             'editor': 'Form Editor Dokumen',
             'import': 'Import Excel Dokumen',
             'manifest_ceisa': 'Manifes Ceisa 4.0',
@@ -4970,6 +5925,8 @@ if ($initialTab === 'editor') {
             'department_request': 'Department Request — Permintaan Pengeluaran Barang',
             'winline_idn': 'Winline ERP — IDN (Incoming Delivery Note)',
             'winline_compare_inv': 'Winline Compare — IDN vs IT Inventory',
+            'winline_material_compare': 'Winline Compare — Master Barang (Winline vs BC)',
+            'winline_reconcile_idn': 'Winline Compare — Reconsile IDN',
             'tracking': 'Tracking Respon Pabean',
             'it_inventory_home': 'Bea Cukai - Home Dashboard',
             'it_inventory_1a': 'IT Inventory - 1A Pemasukan Barang',
@@ -4989,7 +5946,10 @@ if ($initialTab === 'editor') {
             'db': 'Database Browser',
             'version_log': 'Log Update Versi Sistem',
             'inv_material': 'Master Data Barang',
-            'inv_koreksi_klas': 'Koreksi Klasifikasi IT Inventory' + (isAdmin ? ' (KLAS)' : ''),
+            'inv_valid_code': 'Cek Kode Valid (Winline)',
+            'inv_distinct_matrix': 'Matriks Barang Unik (All Plants)',
+            'inv_material_similarity': 'Harmonisasi / Rekomendasi Kode Mirip',
+            'inv_koreksi_klas': 'Koreksi Klasifikasi (KLAS)',
             'inv_bom': 'Master BOM',
             'inv_tarif': 'Master Tarif BM dari Kode HS',
             'inv_jaminan': 'Master Jaminan',
@@ -5009,7 +5969,11 @@ if ($initialTab === 'editor') {
             const curTheme = document.body.getAttribute('data-theme') || localStorage.getItem('ceisa_theme') || 'light';
             const themeParam = `&theme=${encodeURIComponent(curTheme)}`;
             if (tabId === 'daftar_dokumen') return `/daftar_dokumen.php?embedded=1${adminParam}${themeParam}&_t=${Date.now()}`;
+            if (tabId === 'dashboard_h2h') return `/dashboard_h2h.php?cmp_id=${encodeURIComponent(cmpId)}&embedded=1${adminParam}${themeParam}&_t=${Date.now()}`;
             if (tabId === 'transfer') return `/transfer.php?cmp_id=${encodeURIComponent(cmpId)}&embedded=1${adminParam}${themeParam}`;
+            if (tabId === 'plant_validation_report') return `/plant_validation_report.php?cmp_id=${encodeURIComponent(cmpId)}&embedded=1${adminParam}${themeParam}&_t=${Date.now()}`;
+            if (tabId === 'plant_mismatch_report') return `/plant_mismatch_report.php?cmp_id=${encodeURIComponent(cmpId)}&embedded=1${adminParam}${themeParam}&_t=${Date.now()}`;
+            if (tabId === 'audit_final_report') return `/audit_final_report.php?cmp_id=${encodeURIComponent(cmpId)}&embedded=1${adminParam}${themeParam}&_t=${Date.now()}`;
             if (tabId === 'editor') {
                 const effectiveAju = (extraParam !== undefined && extraParam !== null) ? extraParam : currentAjuParam;
                 const ajuParam = (effectiveAju && String(effectiveAju).trim() !== '') 
@@ -5025,6 +5989,8 @@ if ($initialTab === 'editor') {
             if (tabId === 'department_request') return `/department_request.php?cmp_id=${encodeURIComponent(cmpId)}&embedded=1${adminParam}${themeParam}&_t=${Date.now()}`;
             if (tabId === 'winline_idn') return `/winline_compare.php?tab=idn&cmp_id=${encodeURIComponent(cmpId)}&embedded=1${adminParam}${themeParam}&_t=${Date.now()}`;
             if (tabId === 'winline_compare_inv') return `/winline_compare.php?tab=compare&cmp_id=${encodeURIComponent(cmpId)}&embedded=1${adminParam}${themeParam}&_t=${Date.now()}`;
+            if (tabId === 'winline_material_compare') return `/winline_material_compare.php?cmp_id=${encodeURIComponent(cmpId)}&embedded=1${adminParam}${themeParam}&_t=${Date.now()}`;
+            if (tabId === 'winline_reconcile_idn') return `/winline_reconcile_idn.php?cmp_id=${encodeURIComponent(cmpId)}&embedded=1${adminParam}${themeParam}&_t=${Date.now()}`;
             if (tabId === 'tools') return `/tools/index.php?cmp_id=${encodeURIComponent(cmpId)}&embedded=1${adminParam}${themeParam}&_t=${Date.now()}`;
             if (tabId === 'ticket' || tabId === 'system_tickets') return `/ticket.php?cmp_id=${encodeURIComponent(cmpId)}&embedded=1${adminParam}${themeParam}&_t=${Date.now()}`;
             if (tabId === 'inv_qr_label') return `/erp/inv_qr_label.php?cmp_id=${encodeURIComponent(cmpId)}&embedded=1${adminParam}${themeParam}&_t=${Date.now()}`;
@@ -5075,11 +6041,14 @@ if ($initialTab === 'editor') {
             if (tabId === 'company') return isAdmin ? `/company.php?embedded=1${adminParam}${themeParam}&_t=${Date.now()}` : `/daftar_dokumen.php?embedded=1${adminParam}${themeParam}&_t=${Date.now()}`;
             if (tabId === 'app_settings') return `/setting_aplikasi.php?cmp_id=${encodeURIComponent(cmpId)}&embedded=1${adminParam}${themeParam}&_t=${Date.now()}`;
             if (tabId === 'docs') return `/docs.php?embedded=1${adminParam}${themeParam}`;
-            if (tabId === 'db') return isAdmin ? `/db.php?embedded=1${adminParam}${themeParam}` : `/daftar_dokumen.php?embedded=1${adminParam}${themeParam}&_t=${Date.now()}`;
+            if (tabId === 'db') return isDpUser ? `/db.php?embedded=1${adminParam}${themeParam}` : `/daftar_dokumen.php?embedded=1${adminParam}${themeParam}&_t=${Date.now()}`;
             if (tabId === 'version_log') return `/version_log.php?embedded=1${adminParam}${themeParam}&_t=${Date.now()}`;
             
             // Inventory Modul URLs
             if (tabId === 'inv_material') return `/material.php?cmp_id=${encodeURIComponent(cmpId)}&embedded=1${adminParam}${themeParam}`;
+            if (tabId === 'inv_valid_code') return `/material_valid_code.php?cmp_id=${encodeURIComponent(cmpId)}&embedded=1${adminParam}${themeParam}&_t=${Date.now()}`;
+            if (tabId === 'inv_distinct_matrix') return `/material_distinct_matrix.php?cmp_id=${encodeURIComponent(cmpId)}&embedded=1${adminParam}${themeParam}&_t=${Date.now()}`;
+            if (tabId === 'inv_material_similarity') return `/material_similarity.php?cmp_id=${encodeURIComponent(cmpId)}&embedded=1${adminParam}${themeParam}&_t=${Date.now()}`;
             if (tabId === 'inv_koreksi_klas') return `/klas_koreksi.php?cmp_id=${encodeURIComponent(cmpId)}&embedded=1${adminParam}${themeParam}`;
             if (tabId === 'inv_bom') return `/bom.php?cmp_id=${encodeURIComponent(cmpId)}&embedded=1${adminParam}${themeParam}`;
             if (tabId === 'inv_tarif') return `/tarif.php?embedded=1${adminParam}${themeParam}`;
@@ -5097,6 +6066,291 @@ if ($initialTab === 'editor') {
             return `/daftar_dokumen.php?embedded=1${adminParam}${themeParam}&_t=${Date.now()}`;
         }
 
+        const tabIcons = {
+            'daftar_dokumen': '🖥️',
+            'dashboard_h2h': '📈',
+            'transfer': '⊞',
+            'plant_validation_report': '🏢',
+            'plant_mismatch_report': '🔍',
+            'audit_final_report': '📑',
+            'editor': '✏️',
+            'import': '📊',
+            'manifest_ceisa': '🚢',
+            'manifest': '📑',
+            'bc11_monitoring': '🛰️',
+            'dokap': '📎',
+            'load_erp_odoo': '⚡',
+            'winline_sales_invoice': '📑',
+            'winline_dn_transfer': '🚛',
+            'winline_purchase_order': '📦',
+            'department_request': '📋',
+            'winline_idn': '📥',
+            'winline_compare_inv': '⚖️',
+            'winline_material_compare': '🔍',
+            'winline_reconcile_idn': '🔗',
+            'tracking': '🔍',
+            'it_inventory_home': '🏠',
+            'it_inventory_1a': '📥',
+            'it_inventory_1b': '📤',
+            'it_inventory_1c': '⏳',
+            'it_inventory_1d': '📦',
+            'it_inventory_1d_rm': '🧱',
+            'it_inventory_1d_fg': '📦',
+            'it_inventory_1d_cg': '⚙️',
+            'it_inventory_1d_w': '🗑️',
+            'it_inventory_log': '📜',
+            'reff': '🌐',
+            'company': '🏢',
+            'app_settings': '⚙️',
+            'user_management': '👥',
+            'docs': '📖',
+            'db': '🗄️',
+            'version_log': '📋',
+            'inv_material': '🏷️',
+            'inv_valid_code': '🛡️',
+            'inv_distinct_matrix': '🧩',
+            'inv_material_similarity': '✨',
+            'inv_koreksi_klas': '🎯',
+            'inv_bom': '🧩',
+            'inv_tarif': '💲',
+            'inv_jaminan': '📜',
+            'inv_stock_transfer': '🔄',
+            'inv_warehouse_in': '📥',
+            'inv_warehouse_delivery': '🚚',
+            'inv_transfer_bc27': '↔️',
+            'inv_stok_opname': '📋',
+            'inv_scan27': '📷',
+            'inv_unposting_appv': '✅',
+            'inv_stok_awal': '🏁',
+            'inv_adjust_spp': '⚖️',
+            'tools': '🛠️',
+            'ticket': '🎫',
+            'system_tickets': '🎫'
+        };
+
+        window.openTabs = [{ 
+            id: currentTab, 
+            title: breadcrumbTitles[currentTab] || currentTab, 
+            icon: tabIcons[currentTab] || '🖥️', 
+            aju: currentAjuParam 
+        }];
+        window.activeTabId = currentTab;
+
+        function renderWorkspaceTabs() {
+            if (document.body.classList.contains('workspace-tabs-inactive')) return;
+            const scrollEl = document.getElementById('tabWorkspaceScroll');
+            if (!scrollEl) return;
+            if (!window.openTabs || window.openTabs.length === 0) {
+                const initT = breadcrumbTitles[currentTab] || 'Dashboard Ceisa 4.0';
+                const initI = tabIcons[currentTab] || '🖥️';
+                window.openTabs = [{ id: currentTab, title: initT, icon: initI, aju: currentAjuParam }];
+                window.activeTabId = currentTab;
+            }
+
+            let html = '';
+            window.openTabs.forEach(tab => {
+                const isActive = (tab.id === window.activeTabId);
+                const titleStr = escapeHtml(tab.title || tab.id);
+                const iconStr = tab.icon || '📄';
+                const ajuAttr = tab.aju ? escapeHtml(tab.aju) : '';
+                html += `
+                    <div class="tab-workspace-item ${isActive ? 'active' : ''}" 
+                         id="workspace-tab-${escapeHtml(tab.id)}" 
+                         data-tab="${escapeHtml(tab.id)}"
+                         onclick="switchMainTab('${escapeHtml(tab.id)}', '${ajuAttr}')"
+                         title="${titleStr}">
+                        <span class="tab-workspace-icon">${iconStr}</span>
+                        <span class="tab-workspace-title">${titleStr}</span>
+                        <span class="tab-workspace-close" onclick="closeWorkspaceTab('${escapeHtml(tab.id)}', event)" title="Tutup Tab">✕</span>
+                    </div>
+                `;
+            });
+            scrollEl.innerHTML = html;
+
+            const activePill = document.getElementById('workspace-tab-' + window.activeTabId);
+            if (activePill) {
+                activePill.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+            }
+
+            const menu = document.getElementById('openTabsDropdownMenu');
+            if (menu && menu.classList.contains('show')) {
+                renderOpenTabsDropdownList(document.getElementById('openTabsSearchInput')?.value || '');
+            }
+        }
+
+        function scrollWorkspaceTabs(amount) {
+            const scrollEl = document.getElementById('tabWorkspaceScroll');
+            if (scrollEl) {
+                scrollEl.scrollBy({ left: amount, behavior: 'smooth' });
+            }
+        }
+
+        function toggleOpenTabsDropdown(e) {
+            if (e) e.stopPropagation();
+            const menu = document.getElementById('openTabsDropdownMenu');
+            if (!menu) return;
+            const isShowing = menu.classList.contains('show');
+            if (isShowing) {
+                closeOpenTabsDropdown();
+            } else {
+                openOpenTabsDropdown();
+            }
+        }
+
+        function openOpenTabsDropdown() {
+            const menu = document.getElementById('openTabsDropdownMenu');
+            const btn = document.getElementById('btnOpenTabsDropdown');
+            if (!menu) return;
+            renderOpenTabsDropdownList();
+            menu.classList.add('show');
+            menu.style.display = 'flex';
+            if (btn) btn.classList.add('active');
+            setTimeout(() => {
+                const inp = document.getElementById('openTabsSearchInput');
+                if (inp) inp.focus();
+            }, 50);
+        }
+
+        function closeOpenTabsDropdown() {
+            const menu = document.getElementById('openTabsDropdownMenu');
+            const btn = document.getElementById('btnOpenTabsDropdown');
+            if (menu) {
+                menu.classList.remove('show');
+                menu.style.display = 'none';
+            }
+            if (btn) btn.classList.remove('active');
+        }
+
+        function renderOpenTabsDropdownList(filterQuery = '') {
+            const listEl = document.getElementById('openTabsListContainer');
+            const headerCountEl = document.getElementById('openTabsHeaderCount');
+            if (!listEl) return;
+            if (!window.openTabs || window.openTabs.length === 0) {
+                listEl.innerHTML = '<div style="padding:14px; text-align:center; color:var(--text-muted); font-size:9.5px;">Tidak ada tab yang terbuka</div>';
+                if (headerCountEl) headerCountEl.innerText = '(0)';
+                return;
+            }
+
+            if (headerCountEl) {
+                headerCountEl.innerText = `(${window.openTabs.length})`;
+            }
+
+            const q = (filterQuery || '').trim().toLowerCase();
+            const filtered = window.openTabs.filter(t => {
+                if (!q) return true;
+                const titleStr = (t.title || t.id || '').toLowerCase();
+                return titleStr.includes(q);
+            });
+
+            if (filtered.length === 0) {
+                listEl.innerHTML = '<div style="padding:14px; text-align:center; color:var(--text-muted); font-size:9.5px;">Tidak ditemukan tab yang cocok</div>';
+                return;
+            }
+
+            let html = '';
+            filtered.forEach(tab => {
+                const isActive = (tab.id === window.activeTabId);
+                const titleStr = escapeHtml(tab.title || tab.id);
+                const iconStr = tab.icon || '📄';
+                const ajuAttr = tab.aju ? escapeHtml(tab.aju) : '';
+                html += `
+                    <div class="open-tabs-dropdown-item ${isActive ? 'active' : ''}" 
+                         onclick="selectTabFromDropdown('${escapeHtml(tab.id)}', '${ajuAttr}')" 
+                         title="${titleStr}">
+                        <span class="open-tabs-check">${isActive ? '✓' : ''}</span>
+                        <span class="open-tabs-icon">${iconStr}</span>
+                        <span class="open-tabs-text">${titleStr}</span>
+                        <span class="open-tabs-close-btn" onclick="closeTabFromDropdown('${escapeHtml(tab.id)}', event)" title="Tutup Tab">✕</span>
+                    </div>
+                `;
+            });
+            listEl.innerHTML = html;
+        }
+
+        function selectTabFromDropdown(tabId, aju) {
+            closeOpenTabsDropdown();
+            switchMainTab(tabId, aju);
+        }
+
+        function closeTabFromDropdown(tabId, e) {
+            if (e) e.stopPropagation();
+            closeWorkspaceTab(tabId, e);
+            renderOpenTabsDropdownList(document.getElementById('openTabsSearchInput')?.value || '');
+        }
+
+        // Global click-outside & ESC key listener for open tabs dropdown
+        document.addEventListener('click', function(e) {
+            const container = document.getElementById('openTabsDropdownContainer');
+            if (container && !container.contains(e.target)) {
+                closeOpenTabsDropdown();
+            }
+        });
+        document.addEventListener('keydown', function(e) {
+            if (e.key === 'Escape') {
+                closeOpenTabsDropdown();
+            }
+        });
+
+        function closeWorkspaceTab(tabId, e) {
+            if (e) e.stopPropagation();
+            const idx = window.openTabs.findIndex(t => t.id === tabId);
+            if (idx === -1) return;
+
+            if (window.tabIframes && window.tabIframes[tabId]) {
+                try {
+                    window.tabIframes[tabId].remove();
+                } catch(err){}
+                delete window.tabIframes[tabId];
+            }
+
+            window.openTabs.splice(idx, 1);
+
+            if (window.activeTabId === tabId) {
+                if (window.openTabs.length > 0) {
+                    const nextTab = window.openTabs[Math.max(0, idx - 1)] || window.openTabs[0];
+                    switchMainTab(nextTab.id, nextTab.aju);
+                } else {
+                    switchMainTab('daftar_dokumen');
+                }
+            } else {
+                renderWorkspaceTabs();
+            }
+        }
+
+        function closeOtherTabs() {
+            if (!window.activeTabId) return;
+            const curActive = window.activeTabId;
+            Object.keys(window.tabIframes || {}).forEach(tid => {
+                if (tid !== curActive) {
+                    try { window.tabIframes[tid].remove(); } catch(e){}
+                    delete window.tabIframes[tid];
+                }
+            });
+            window.openTabs = window.openTabs.filter(t => t.id === curActive);
+            renderWorkspaceTabs();
+            showToast('Tab lainnya telah ditutup');
+        }
+
+        function closeAllTabs() {
+            Object.keys(window.tabIframes || {}).forEach(tid => {
+                try { window.tabIframes[tid].remove(); } catch(e){}
+                delete window.tabIframes[tid];
+            });
+            window.openTabs = [];
+            switchMainTab('daftar_dokumen');
+            showToast('Semua tab telah ditutup');
+        }
+
+        function reloadActiveTab() {
+            if (!window.activeTabId) return;
+            const ifrm = window.tabIframes && window.tabIframes[window.activeTabId];
+            if (ifrm) {
+                showIframeLoader(breadcrumbTitles[window.activeTabId] || 'Halaman');
+                ifrm.src = getTabUrl(window.activeTabId, currentCmpId, currentAjuParam);
+                showToast('Memuat ulang tab...');
+            }
+        }
+
         function switchMainTab(tabId, extraParam) {
             if (isBcRole && !tabId.startsWith('it_inventory')) {
                 showToast('⚠️ Hak akses Anda dibatasi khusus untuk Laporan IT Inventory.');
@@ -5112,6 +6366,21 @@ if ($initialTab === 'editor') {
             } else {
                 currentAjuParam = '';
             }
+
+            // Sinkronkan ke daftar openTabs
+            if (!window.openTabs) window.openTabs = [];
+            const existingTab = window.openTabs.find(t => t.id === tabId);
+            if (!existingTab) {
+                const titleStr = breadcrumbTitles[tabId] || tabId;
+                const iconStr = tabIcons[tabId] || '📄';
+                window.openTabs.push({ id: tabId, title: titleStr, icon: iconStr, aju: currentAjuParam });
+            } else if (extraParam !== undefined && extraParam !== null && String(extraParam).trim() !== '') {
+                existingTab.aju = currentAjuParam;
+            }
+            window.activeTabId = tabId;
+
+            // Render workspace tab bar
+            renderWorkspaceTabs();
             document.querySelectorAll('.kt-menu__item:not(.kt-menu__item--submenu)').forEach(b => b.classList.remove('active'));
             const activeNav = document.getElementById('nav-item-' + tabId);
             if (activeNav) activeNav.classList.add('active');
@@ -5130,7 +6399,7 @@ if ($initialTab === 'editor') {
 
             // Pastikan sub modul Data Master terbuka jika tab Data Master aktif
             const masterParent = document.getElementById('nav-item-master_parent');
-            if (masterParent && (tabId === 'inv_material' || tabId === 'inv_koreksi_klas' || tabId === 'inv_bom' || tabId === 'inv_jaminan')) {
+            if (masterParent && (tabId === 'inv_material' || tabId === 'inv_valid_code' || tabId === 'inv_material_similarity' || tabId === 'inv_koreksi_klas' || tabId === 'inv_bom' || tabId === 'inv_jaminan')) {
                 masterParent.classList.add('kt-menu__item--open');
             }
 
@@ -5142,7 +6411,7 @@ if ($initialTab === 'editor') {
 
             // Pastikan sub modul Winline Compare terbuka jika tab Winline Compare aktif
             const winlineCompareParent = document.getElementById('nav-item-winline_compare_parent');
-            if (winlineCompareParent && (tabId === 'winline_idn' || tabId === 'winline_compare_inv')) {
+            if (winlineCompareParent && (tabId === 'winline_idn' || tabId === 'winline_compare_inv' || tabId === 'winline_material_compare' || tabId === 'winline_reconcile_idn')) {
                 winlineCompareParent.classList.add('kt-menu__item--open');
             }
 
@@ -5290,8 +6559,14 @@ if ($initialTab === 'editor') {
                     window.tabIframes[tabId].style.display = 'block';
                     syncIframeState(window.tabIframes[tabId]);
                     try {
-                        if (window.tabIframes[tabId].contentWindow && typeof window.tabIframes[tabId].contentWindow.loadData === 'function') {
-                            window.tabIframes[tabId].contentWindow.loadData();
+                        const win = window.tabIframes[tabId].contentWindow;
+                        if (win) {
+                            if (typeof win.loadData === 'function') {
+                                win.loadData();
+                            }
+                            if (tabId === 'department_request' && typeof win.checkPendingTransferPrefill === 'function') {
+                                win.checkPendingTransferPrefill();
+                            }
                         }
                     } catch(e) {}
                 } else {
@@ -5441,12 +6716,139 @@ if ($initialTab === 'editor') {
             } catch(e) {}
         }
 
+        const IT_INV_SHELL_DICT = {
+            id: {
+                bc_portal_hdr: 'BEA CUKAI PORTAL',
+                bc_home_dash: 'Home Dashboard',
+                bc_rpt_hdr: 'IT INVENTORY REPORT',
+                bc_1a: '1A - Pemasukan Barang',
+                bc_1b: '1B - Pengeluaran Barang',
+                bc_1c: '1C - Posisi WIP',
+                bc_1d_rm: '1D - Mutasi Bahan Baku',
+                bc_1d_fg: '1D - Mutasi Barang Jadi',
+                bc_1d_cg: '1D - Mutasi Mesin & Alat',
+                bc_1d_w: '1D - Mutasi Reject & Scrap',
+                bc_log: 'Log Perubahan Data',
+                bc_settings_hdr: 'PENGATURAN',
+                bc_chg_pass: 'Ganti Password',
+                bc_logout: 'Log Out',
+                sb_1a: 'Laporan Pemasukan',
+                sb_1b: 'Laporan Pengeluaran',
+                sb_1c: 'Posisi WIP',
+                sb_1d: 'Mutasi Barang',
+                sb_log: 'Log Perubahan Data',
+                tabs: {
+                    it_inventory_home: 'Bea Cukai - Home Dashboard',
+                    it_inventory_1a: 'IT Inventory - 1A Pemasukan Barang',
+                    it_inventory_1b: 'IT Inventory - 1B Pengeluaran Barang',
+                    it_inventory_1c: 'IT Inventory - 1C Posisi WIP',
+                    it_inventory_1d: 'IT Inventory - 1D Mutasi Barang',
+                    it_inventory_1d_rm: 'IT Inventory - 1D Mutasi Bahan Baku',
+                    it_inventory_1d_fg: 'IT Inventory - 1D Mutasi Barang Jadi',
+                    it_inventory_1d_cg: 'IT Inventory - 1D Mutasi Mesin & Alat',
+                    it_inventory_1d_w: 'IT Inventory - 1D Mutasi Reject & Scrap',
+                    it_inventory_log: 'IT Inventory - Log Perubahan Data'
+                }
+            },
+            en: {
+                bc_portal_hdr: 'CUSTOMS PORTAL',
+                bc_home_dash: 'Home Dashboard',
+                bc_rpt_hdr: 'IT INVENTORY REPORT',
+                bc_1a: '1A - Incoming Goods',
+                bc_1b: '1B - Outgoing Goods',
+                bc_1c: '1C - WIP Position',
+                bc_1d_rm: '1D - Raw Material Movement',
+                bc_1d_fg: '1D - Finished Goods Movement',
+                bc_1d_cg: '1D - Machinery & Equipment',
+                bc_1d_w: '1D - Reject & Scrap Movement',
+                bc_log: 'Data Revision Log',
+                bc_settings_hdr: 'SETTINGS',
+                bc_chg_pass: 'Change Password',
+                bc_logout: 'Log Out',
+                sb_1a: 'Incoming Report',
+                sb_1b: 'Outgoing Report',
+                sb_1c: 'WIP Position',
+                sb_1d: 'Inventory Movement',
+                sb_log: 'Data Revision Log',
+                tabs: {
+                    it_inventory_home: 'Customs - Home Dashboard',
+                    it_inventory_1a: 'IT Inventory - 1A Incoming Goods',
+                    it_inventory_1b: 'IT Inventory - 1B Outgoing Goods',
+                    it_inventory_1c: 'IT Inventory - 1C WIP Position',
+                    it_inventory_1d: 'IT Inventory - 1D Inventory Movement',
+                    it_inventory_1d_rm: 'IT Inventory - 1D Raw Material Movement',
+                    it_inventory_1d_fg: 'IT Inventory - 1D Finished Goods Movement',
+                    it_inventory_1d_cg: 'IT Inventory - 1D Machinery & Equipment',
+                    it_inventory_1d_w: 'IT Inventory - 1D Reject & Scrap Movement',
+                    it_inventory_log: 'IT Inventory - Data Revision Log'
+                }
+            }
+        };
+
+        function applyItInvShellI18n(lang) {
+            if (lang !== 'id' && lang !== 'en') return;
+            const d = IT_INV_SHELL_DICT[lang] || IT_INV_SHELL_DICT.id;
+            document.querySelectorAll('[data-it-i18n]').forEach(el => {
+                const k = el.getAttribute('data-it-i18n');
+                if (d[k]) el.textContent = d[k];
+            });
+            if (typeof breadcrumbTitles === 'object' && d.tabs) {
+                Object.keys(d.tabs).forEach(k => { breadcrumbTitles[k] = d.tabs[k]; });
+                if (window.activeTabId && breadcrumbTitles[window.activeTabId]) {
+                    const bcEl = document.getElementById('topbarBreadcrumb');
+                    if (bcEl) bcEl.innerText = breadcrumbTitles[window.activeTabId];
+                }
+                if (Array.isArray(window.openTabs)) {
+                    window.openTabs.forEach(t => {
+                        if (d.tabs[t.id]) t.title = d.tabs[t.id];
+                    });
+                    if (typeof renderWorkspaceTabs === 'function') renderWorkspaceTabs();
+                }
+            }
+        }
+
         function setAppLanguage(lang) {
             if (!['id', 'en', 'vi'].includes(lang)) lang = 'id';
             localStorage.setItem('ceisa_app_lang', lang);
+            if (lang === 'id' || lang === 'en') {
+                localStorage.setItem('it_inv_lang', lang);
+            }
+
+            const isItInvActive = isBcRole || (window.activeTabId && String(window.activeTabId).startsWith('it_inventory'));
+
+            updateActiveLangUI(lang);
+            if (lang === 'id' || lang === 'en') {
+                applyItInvShellI18n(lang);
+            }
+
+            if (window.WinlineI18n) {
+                window.WinlineI18n.setLang(lang);
+            }
+
+            if (window.tabIframes) {
+                Object.values(window.tabIframes).forEach(ifrm => {
+                    try {
+                        if (ifrm && ifrm.contentWindow) {
+                            ifrm.contentWindow.postMessage({ type: 'CEISA_LANG_CHANGE', lang: lang }, '*');
+                            const isItIframe = !!(ifrm.src && ifrm.src.includes('it_inventory.php'));
+                            if (!isItIframe && !isItInvActive) {
+                                const ifrmCombo = ifrm.contentDocument && ifrm.contentDocument.querySelector('.goog-te-combo');
+                                if (ifrmCombo) {
+                                    ifrmCombo.value = lang;
+                                    ifrmCombo.dispatchEvent(new Event('change'));
+                                }
+                            }
+                        }
+                    } catch(e) {}
+                });
+            }
+
+            // Native ID/EN mode for IT Inventory & Bea Cukai Portal: tanpa Google Translator & tanpa reload
+            if (isItInvActive && (lang === 'id' || lang === 'en')) {
+                return;
+            }
 
             const host = window.location.hostname;
-            const expires = 'Thu, 01 Jan 2030 00:00:00 UTC';
             const transVal = (lang === 'id') ? '/id/id' : ('/id/' + lang);
 
             document.cookie = 'googtrans=' + transVal + '; path=/;';
@@ -5455,28 +6857,12 @@ if ($initialTab === 'editor') {
                 document.cookie = 'googtrans=' + transVal + '; domain=.' + host + '; path=/;';
             }
 
-            updateActiveLangUI(lang);
-
             const combo = document.querySelector('.goog-te-combo');
             if (combo) {
                 combo.value = lang;
                 combo.dispatchEvent(new Event('change'));
             } else {
                 window.location.reload();
-            }
-
-            if (window.tabIframes) {
-                Object.values(window.tabIframes).forEach(ifrm => {
-                    try {
-                        if (ifrm && ifrm.contentWindow) {
-                            const ifrmCombo = ifrm.contentDocument && ifrm.contentDocument.querySelector('.goog-te-combo');
-                            if (ifrmCombo) {
-                                ifrmCombo.value = lang;
-                                ifrmCombo.dispatchEvent(new Event('change'));
-                            }
-                        }
-                    } catch(e) {}
-                });
             }
         }
 
@@ -5487,15 +6873,43 @@ if ($initialTab === 'editor') {
         }
 
         function loadSavedLanguage() {
-            let currentLang = 'id';
-            const match = document.cookie.match(/(?:^|;\s*)googtrans=\/id\/([a-z]{2})/);
-            if (match && ['id', 'en', 'vi'].includes(match[1])) {
-                currentLang = match[1];
-            } else {
-                currentLang = localStorage.getItem('ceisa_app_lang') || 'id';
+            let currentLang = localStorage.getItem('ceisa_app_lang') || localStorage.getItem('it_inv_lang') || 'id';
+            if (!isBcRole) {
+                const match = document.cookie.match(/(?:^|;\s*)googtrans=\/id\/([a-z]{2})/);
+                if (match && ['id', 'en', 'vi'].includes(match[1]) && !localStorage.getItem('ceisa_app_lang')) {
+                    currentLang = match[1];
+                }
             }
+            if (!['id', 'en', 'vi'].includes(currentLang)) currentLang = 'id';
+            if (isBcRole && currentLang === 'vi') currentLang = 'id';
+
             updateActiveLangUI(currentLang);
+            if (currentLang === 'id' || currentLang === 'en') {
+                applyItInvShellI18n(currentLang);
+            }
+            if (window.WinlineI18n) {
+                window.WinlineI18n.setLang(currentLang);
+            }
         }
+
+        window.addEventListener('message', function(event) {
+            if (!event.data) return;
+            if (event.data.type === 'WINLINE_LANG_CHANGE') {
+                const l = event.data.lang;
+                if (['id', 'en'].includes(l)) {
+                    updateActiveLangUI(l);
+                    if (window.WinlineI18n) window.WinlineI18n.setLang(l);
+                }
+            } else if (event.data.type === 'IT_INV_LANG_CHANGE') {
+                const l = event.data.lang;
+                if (['id', 'en'].includes(l)) {
+                    localStorage.setItem('ceisa_app_lang', l);
+                    localStorage.setItem('it_inv_lang', l);
+                    updateActiveLangUI(l);
+                    applyItInvShellI18n(l);
+                }
+            }
+        });
 
         function setTheme(theme) {
             if (theme !== 'light' && theme !== 'dark') theme = 'light';
@@ -5610,6 +7024,58 @@ if ($initialTab === 'editor') {
         }
         document.addEventListener('DOMContentLoaded', initLoginFormProtection);
 
+        function selectLoginPlant(plantCode, forceSet = false) {
+            const cmpInput = document.getElementById('loginCmp');
+            const chips = document.querySelectorAll('.login-plant-badges .plant-chip[data-plant]');
+            const infoEl = document.getElementById('loginPlantSelectedInfo');
+            if (!cmpInput || !chips.length) return;
+
+            const normalized = String(plantCode || '').trim().toUpperCase();
+            const currentVal = String(cmpInput.value || '').trim().toUpperCase();
+            const nextPlant = (!forceSet && normalized !== '' && currentVal === normalized) ? 'framas' : (normalized || 'framas');
+
+            cmpInput.value = nextPlant;
+            let activeDesc = '';
+            chips.forEach(function(chip) {
+                const chipPlant = String(chip.getAttribute('data-plant') || '').trim().toUpperCase();
+                const isSelected = (chipPlant !== '' && chipPlant === nextPlant);
+                chip.classList.toggle('selected', isSelected);
+                chip.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+                if (isSelected) {
+                    activeDesc = chip.getAttribute('data-desc') || '';
+                }
+            });
+
+            if (infoEl) {
+                if (nextPlant === 'framas') {
+                    infoEl.innerHTML = '';
+                    infoEl.classList.remove('is-active');
+                } else {
+                    infoEl.innerHTML = '<span class="plant-selected-pill"><i class="fa-solid fa-location-dot" style="color:#1677ff;"></i> <strong>' + nextPlant + '</strong>' + (activeDesc ? ' &middot; ' + activeDesc : '') + '</span>';
+                    infoEl.classList.add('is-active');
+                }
+            }
+
+            try {
+                if (nextPlant === 'framas') {
+                    localStorage.removeItem('ceisa_login_selected_plant');
+                } else {
+                    localStorage.setItem('ceisa_login_selected_plant', nextPlant);
+                }
+            } catch (e) {}
+        }
+
+        document.addEventListener('DOMContentLoaded', function() {
+            const cmpInput = document.getElementById('loginCmp');
+            if (!cmpInput || cmpInput.tagName !== 'INPUT') return;
+            try {
+                const savedPlant = localStorage.getItem('ceisa_login_selected_plant');
+                if (savedPlant && ['FRM-1', 'FRM-2', 'FRM-3', 'PDPLB'].includes(savedPlant.toUpperCase())) {
+                    selectLoginPlant(savedPlant.toUpperCase(), true);
+                }
+            } catch (e) {}
+        });
+
         function onLoginCmpChange(val) {
             const grp = document.getElementById('groupLoginUsername');
             const inp = document.getElementById('loginUsername');
@@ -5658,6 +7124,13 @@ if ($initialTab === 'editor') {
             fd.append('cmp_id', cmp);
             fd.append('username', username);
             fd.append('password', pass);
+            const isRemember = document.getElementById('loginRemember')?.checked ? '1' : '0';
+            fd.append('remember', isRemember);
+            if (isRemember === '1') {
+                localStorage.setItem('ceisa_remember_user', username);
+            } else {
+                localStorage.removeItem('ceisa_remember_user');
+            }
 
             try {
                 const res = await fetch('index.php', { method: 'POST', body: fd });
@@ -6320,6 +7793,23 @@ if ($initialTab === 'editor') {
                             switchMainTab('daftar_dokumen');
                         }
                     }
+                    if (s.enable_workspace_tabs !== undefined) {
+                        if (isBcRole) return;
+                        const tabB = document.getElementById('tabWorkspaceBar');
+                        const ifrmW = document.getElementById('iframeWrapper');
+                        if (s.enable_workspace_tabs === '0') {
+                            document.body.classList.remove('workspace-tabs-active');
+                            document.body.classList.add('workspace-tabs-inactive');
+                            if (tabB) tabB.style.display = 'none';
+                            if (ifrmW) ifrmW.style.height = 'calc(100vh - 38px)';
+                        } else {
+                            document.body.classList.remove('workspace-tabs-inactive');
+                            document.body.classList.add('workspace-tabs-active');
+                            if (tabB) tabB.style.display = '';
+                            if (ifrmW) ifrmW.style.height = 'calc(100vh - 72px)';
+                            renderWorkspaceTabs();
+                        }
+                    }
                 }
             } else if (e.data.type === 'LIVE_SIDEBAR_FONT_CHANGE') {
                 if (!isSuperAdmin || e.data.scope === 'global') {
@@ -6330,6 +7820,29 @@ if ($initialTab === 'editor') {
                     const subEl = document.getElementById('sidebarBrandSub');
                     if (subEl && e.data.subFontSize) {
                         subEl.style.fontSize = e.data.subFontSize;
+                    }
+                }
+            } else if (e.data.type === 'TOGGLE_TAB_FULLSCREEN') {
+                const wrap = document.getElementById('iframeWrapper');
+                if (wrap) {
+                    if (e.data.isMax) {
+                        wrap.classList.add('iframe-wrapper-fullscreen');
+                    } else {
+                        wrap.classList.remove('iframe-wrapper-fullscreen');
+                    }
+                }
+            }
+        });
+
+        // ESC Keydown listener to restore tab/grid fullscreen
+        window.addEventListener('keydown', function(e) {
+            if (e.key === 'Escape') {
+                const wrap = document.getElementById('iframeWrapper');
+                if (wrap && wrap.classList.contains('iframe-wrapper-fullscreen')) {
+                    wrap.classList.remove('iframe-wrapper-fullscreen');
+                    const mainIframe = document.getElementById('mainFrame');
+                    if (mainIframe && mainIframe.contentWindow) {
+                        mainIframe.contentWindow.postMessage({ type: 'RESTORE_TAB_FULLSCREEN' }, '*');
                     }
                 }
             }
@@ -6529,6 +8042,7 @@ if ($initialTab === 'editor') {
             loadSavedIconStyle();
             loadSidebarPinState();
             applyRoleMenuVisibility();
+            renderWorkspaceTabs();
 
             const iframe = document.getElementById('mainFrame');
             if (iframe) {
@@ -6537,6 +8051,9 @@ if ($initialTab === 'editor') {
             checkAlertNotificationBadge();
         };
     </script>
+    <script src="/assets/winline_i18n.js"></script>
+    <?php if ($userRole !== 'bc'): ?>
     <script type="text/javascript" src="//translate.google.com/translate_a/element.js?cb=googleTranslateElementInit"></script>
+    <?php endif; ?>
 </body>
 </html>

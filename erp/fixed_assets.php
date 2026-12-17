@@ -36,7 +36,7 @@ $action = $_REQUEST['action'] ?? '';
 // Helper where clause for Fixed Assets
 function getFaWhereClause($sessionCmpId, $escCmp) {
     $cmp = !empty($sessionCmpId) ? "(a.cmp_id = '$escCmp' OR a.cmp_id = '' OR a.cmp_id IS NULL)" : "1=1";
-    return "$cmp AND (IFNULL(a.UNIT_ASET, 0) > 0 OR a.KLAS IN (SELECT tipe FROM bc_tipe WHERE grp IN ('CG', 'FA')) OR a.KLAS IN ('Factory Equipment', 'Machine', 'Office Equipments', 'Part Machine', 'Vehicles', 'Buildings', 'Land', 'Tools', 'Mold'))";
+    return "$cmp AND (IFNULL(a.UNIT_ASET, 0) > 0 OR a.KLAS IN (SELECT tipe FROM bc_tipe WHERE grp IN ('CG', 'FA')) OR a.KLAS IN ('Factory Equipment', 'Machine', 'Office Equipments', 'Sparepart', 'Part Machine', 'Vehicles', 'Buildings', 'Land', 'Tools', 'Mold'))";
 }
 
 // =========================================================================
@@ -946,7 +946,7 @@ if ($action === 'depreciation_schedule') {
         <button type="button" class="pill-btn" onclick="setKlasFilter('Machine', this)">Machine</button>
         <button type="button" class="pill-btn" onclick="setKlasFilter('Mold', this)">Mold</button>
         <button type="button" class="pill-btn" onclick="setKlasFilter('Factory Equipment', this)">Factory Equipment</button>
-        <button type="button" class="pill-btn" onclick="setKlasFilter('Part Machine', this)">Part Machine</button>
+        <button type="button" class="pill-btn" onclick="setKlasFilter('Sparepart', this)">Sparepart</button>
         <button type="button" class="pill-btn" onclick="setKlasFilter('Tools', this)">Tools</button>
         <button type="button" class="pill-btn" onclick="setKlasFilter('Office Equipments', this)">Office Equipments</button>
         <button type="button" class="pill-btn" onclick="setKlasFilter('Vehicles', this)">Vehicles</button>
@@ -1078,7 +1078,7 @@ if ($action === 'depreciation_schedule') {
                             <option value="Machine">Machine (Mesin Produksi)</option>
                             <option value="Mold">Mold (Cetakan Moulding)</option>
                             <option value="Factory Equipment">Factory Equipment (Peralatan Pabrik)</option>
-                            <option value="Part Machine">Part Machine (Suku Cadang Mesin)</option>
+                            <option value="Sparepart">Sparepart (Suku Cadang)</option>
                             <option value="Tools">Tools (Alat Perkakas)</option>
                             <option value="Office Equipments">Office Equipments (Peralatan Kantor)</option>
                             <option value="Vehicles">Vehicles (Kendaraan)</option>
